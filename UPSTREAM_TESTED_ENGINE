@@ -27,7 +27,7 @@
 # add a line to the log below. Do not widen it because a customer complained
 # that the gate fired; the gate firing is the feature.
 
-min = 0.20.5
+min = 0.20.4
 max = 0.20.6
 
 # Upstream's git tags are date-stamped, not semver — 0.20.6 ships as v2026.8.27 —
@@ -38,6 +38,16 @@ max_ref = v2026.8.27
 
 # Log
 # ---
+# 0.20.4  tested 2026-12-14. This is the version the installer bootstrap.py runs
+#         actually installs: RORHITD/amelias-agent (INSTALLER_URL) is a pinned
+#         snapshot of upstream at 0.20.4, so with min = 0.20.5 every fresh desktop
+#         install was refused here and the bundled server never started (seen on
+#         a real fresh install: empty HOME, Finder PATH, built desktop app).
+#         Checked: `check_engine_contract.py --mode symbols` against a clone of
+#         that snapshot (147 names, OK; three optional ones absent and handled),
+#         then a real session on it — the desktop app installed it from scratch,
+#         this server started on it, and a build turn on local Ollama
+#         (qwen4:35b-a3b) called write_file and wrote the asked-for file.
 # 0.20.5  tested — the version this pin was introduced against.
 # 0.20.6  allowed — patch release in the same 0.20 line.
 # 0.21.0  NOT yet accepted. Released 2026-08-31 ("The Pantheon Release"):
