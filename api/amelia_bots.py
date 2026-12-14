@@ -674,7 +674,80 @@ _LOCAL_CANDIDATES: tuple[tuple[str, str], ...] = (
     ("ollama", "http://127.0.0.1:11434"),
     ("lmstudio", "http://127.0.0.1:1234"),
     ("mlx", "http://127.0.0.1:8080"),
+    # Jan's local API server. Same list as the desktop connector
+    # (amelias-agent-ios desktop/crates/amelia-connector/src/runtimes.rs), so
+    # "the models on this computer" means the same thing to both.
+    ("jan", "http://127.0.0.1:1337"),
 )
+
+
+def _ollama_host_base() -> str | None:
+    """OLLAMA_HOST, the variable Ollama itself reads, when it names THIS
+    computer — as an origin ("http://127.0.0.1:11500"). None when unset or
+    pointing anywhere else: a remote Ollama is somebody else's machine, and a
+    model on it is not free and not local.
+
+    Parsed and rebuilt from host and port, never passed through: a string
+    that merely looks like loopback ("http:@evil.example/://127.0.0.1") must
+    not be sent anywhere."""
+    raw = (os.environ.get("OLLAMA_HOST") or "").strip()
+    if not raw:
+        return None
+    from urllib.parse import urlsplit
+
+    has_scheme = "://" in raw
+    try:
+        u = urlsplit(raw if has_scheme else f"http://{raw}")
+        port = u.port
+    except ValueError:
+        return None
+    if u.scheme not in ("http", "https") or u.username or u.password:
+        return None
+    host = (u.hostname or "").lower()
+    if host in ("0.0.0.0", "127.0.0.1"):
+        host = "127.0.0.1"
+    elif host == "localhost":
+        host = "localhost"
+    elif host == "::1":
+        host = "[::1]"
+    else:
+        return None
+    if port is None:
+        # "host" alone means Ollama's port; a URL with a scheme and no port
+        # means that scheme's port, the way any URL is read.
+        port = 11434 if not has_scheme else (443 if u.scheme == "https" else 80)
+    return f"{u.scheme}://{host}:{port}"
+
+
+def _local_candidates() -> tuple[tuple[str, str], ...]:
+    base = _ollama_host_base()
+    if not base:
+        return _LOCAL_CANDIDATES
+    return tuple((pid, base if pid == "ollama" else url) for pid, url in _LOCAL_CANDIDATES)
+
+
+def runs_elsewhere(model_id: str, entry: dict | None = None) -> bool:
+    """True for a model a local server only RELAYS to somewhere else: Ollama's
+    cloud models (named "...:cloud" / "...-cloud", with remote_host or
+    remote_model set) and Jan's remote engines (engine "openai", "anthropic",
+    ...). Running one sends the person's words off this computer, so it is
+    never offered or picked as a local model. Same rule as the desktop
+    connector's runs_elsewhere()."""
+    name = str(model_id or "").strip().lower()
+    tag = name.rsplit(":", 1)[-1]
+    if tag == "cloud" or tag.endswith("-cloud") or name.endswith("-cloud"):
+        return True
+    entry = entry if isinstance(entry, dict) else {}
+    for key in ("remote_host", "remote_model"):
+        if str(entry.get(key) or "").strip():
+            return True
+    engine = str(entry.get("engine") or "").strip().lower()
+    if engine and engine not in {
+        "llama-cpp", "llamacpp", "llama.cpp", "cortex", "cortex.llamacpp",
+        "nitro", "mlx", "onnx", "tensorrt-llm",
+    }:
+        return True
+    return False
 
 
 def _configured_base_url(provider_id: str) -> str | None:
@@ -691,7 +764,10 @@ def _probe_openai_compat(base_url: str, timeout: float = 2.5) -> list[str] | Non
         req = urllib.request.Request(base_url.rstrip("/") + "/v1/models")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
-        ids = [m.get("id") for m in (data.get("data") or []) if isinstance(m, dict) and m.get("id")]
+        ids = [
+            m.get("id") for m in (data.get("data") or [])
+            if isinstance(m, dict) and m.get("id") and not runs_elsewhere(m.get("id"), m)
+        ]
         return ids
     except Exception:
         return None
@@ -705,15 +781,17 @@ def discover_local_models() -> list[dict]:
     Unfiltered on purpose — this is also what status_snapshot() reports as
     ``local_models`` for transparency, so it should show everything actually
     installed. A model on the user's own computer is never restricted from
-    *availability* by name — the only thing excluded here is a model that
-    cannot chat at all (embedding-only, vision-only). Preferring a mainstream
+    *availability* by name. Excluded here: models a local server only relays
+    to the cloud (``runs_elsewhere``) — they are not on this computer.
+    Models that cannot chat at all (embedding-only, vision-only) are listed
+    but never selected (``cannot_chat``). Preferring a mainstream
     model for the automatic default lives in ``select_model`` /
     ``choose_model_endpoint`` below, applied at the point a model is chosen
     to run something, not at discovery time.
     """
     found: list[dict] = []
     seen_urls: set[str] = set()
-    for provider_id, default_base in _LOCAL_CANDIDATES:
+    for provider_id, default_base in _local_candidates():
         base = _configured_base_url(provider_id) or default_base
         if base in seen_urls:
             continue
