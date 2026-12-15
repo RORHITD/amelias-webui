@@ -8836,7 +8836,10 @@ _DESKTOP_PAID_HELP_RUNS = {}
 def _desktop_check_key(command, workdir=None):
     """Match common build checks across quiet and verbose reruns."""
     try:
-        words = shlex.split(command)
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
     except ValueError:
         return None
     directory = (os.path.normpath(workdir or "."),) if isinstance(workdir, (str, type(None))) else (".",)
@@ -8864,6 +8867,15 @@ def _desktop_check_key(command, workdir=None):
         words = words[1:]
     if not words:
         return None
+    if words[0] == "npm":
+        separator = words.index("--") if "--" in words else len(words)
+        options = words[1:separator]
+        if any(word in {"-v", "--version"} for word in options):
+            return None
+        words = [words[0], *(
+            word for word in options
+            if word not in {"-s", "--silent"} and not word.startswith("--loglevel=")
+        ), *words[separator:]]
     if words[0] in {"npm", "pnpm", "yarn", "bun"}:
         while words[1:2] and words[1] in {"--silent", "--quiet", "--verbose", "-q", "-v"}:
             del words[1]

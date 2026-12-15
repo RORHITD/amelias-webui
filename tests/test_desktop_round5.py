@@ -265,13 +265,14 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
 
 
 @pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "exhausted_checks", "read_then_instructions", "save_instructions", "local_success", "cargo_rerun", "npm_probe",
-    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "unrelated_chat"])
+    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "fast_partial", "fast_partial_status", "unrelated_chat"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
     from api.config import SESSION_AGENT_CACHE
 
     fast_refusal = attempt in {"fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal"}
+    fast_partial = attempt in {"fast_partial", "fast_partial_status"}
     repeat_ids_on_fast = attempt == "repeated_ids"
     exhausted = attempt == "exhausted_checks"
     checks_on_fast = attempt in {"checks_on_fast", "exhausted_checks"}
@@ -343,6 +344,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 replies = {
                     "refused_build": "I can't build that.",
                     "fast_refusal": "I can't build that.",
+                    "fast_partial": "I can't build that.",
+                    "fast_partial_status": "I can't build that.",
                     "fast_incomplete_refusal": "I can't build that.",
                     "fast_apologetic_refusal": "I can't build that.",
                     "instructions_only": "Create index.html and paste this code into it.",
@@ -408,6 +411,9 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 headers={"Authorization": "Bearer " + self.kwargs["api_key"]},
             ), timeout=2) as response:
                 answer = json.load(response)["choices"][0]["message"]
+            if fast_partial:
+                partial_result = {"partial": True} if attempt == "fast_partial" else {"status": "partial"}
+                return {**partial_result, "messages": messages, "final_response": "Made one of three pages."}
             if fast_refusal:
                 reply = "Sorry, I'm unable to build this." if attempt == "fast_apologetic_refusal" else "I can't build that."
                 return {"messages": messages, "completed": attempt != "fast_incomplete_refusal", "final_response": reply}
@@ -442,7 +448,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             streaming._run_agent_streaming(
                 session.session_id, prompt, session.model, session.workspace, stream_id,
                 model_provider=session.model_provider, desktop_help=make_help(
-                    monkeypatch, origin, policy_headers(cap="fast") if fast_refusal else None,
+                    monkeypatch, origin, policy_headers(cap="fast") if fast_refusal or fast_partial else None,
                 ),
                 attachments=attachments,
             )
@@ -479,14 +485,14 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     assert [call[0] for call in calls] == [
         "/v1/machines/next-model", "/v1/machines/model",
     ] * (2 if climbs else 1)
-    assert calls[0][2]["outcome"] == ("refused" if fast_refusal else expected.get(attempt, "tool_error"))
+    assert calls[0][2]["outcome"] == ("refused" if fast_refusal or fast_partial else expected.get(attempt, "tool_error"))
     if checks_on_fast:
         assert calls[2][2]["outcome"] == "truncated"
     persisted = json.loads((tmp_path / f"{session.session_id}.json").read_text())
     assert persisted["model"] == "coding:7b"
     assert persisted["model_provider"] == "custom:ollama"
     assert persisted["estimated_cost"] == pytest.approx(0.025 if climbs else 0.0125)
-    if fast_refusal:
+    if fast_refusal or fast_partial:
         assert all(event != "done" for event, _ in q.queue)
         errors = [payload for event, payload in q.queue if event == "apperror"]
         assert len(errors) == 1
@@ -908,6 +914,29 @@ def test_missing_desktop_project_does_not_switch_workspace(monkeypatch, tmp_path
     assert session.workspace == str(tmp_path / "missing")
 
 
+def test_new_chat_cannot_rebind_a_missing_project(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from api import routes, workspace
+
+    monkeypatch.setattr(workspace, "_home_path", lambda: tmp_path.resolve())
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    fallback = tmp_path / "other-project"
+    fallback.mkdir()
+    saved = str(tmp_path / "missing")
+    previous = SimpleNamespace(project_id="project", workspace=saved)
+    monkeypatch.setattr(routes, "get_session", lambda *args, **kwargs: previous)
+    monkeypatch.setattr(routes, "get_last_workspace", lambda: fallback)
+    body = {
+        "project_id": "project",
+        "workspace": saved,
+        "workspace_inherited_from_prev_session": True,
+    }
+    with pytest.raises(ValueError, match="Reopen the project"):
+        routes._resolve_new_session_workspace(body, "previous")
+    previous.project_id = None
+    assert routes._resolve_new_session_workspace(body, "previous") == str(fallback.resolve())
+
+
 def test_desktop_files_cannot_rebind_a_missing_project(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from urllib.parse import urlsplit
@@ -962,6 +991,10 @@ def test_desktop_checks_handle_setup_and_output_only_flags():
     assert not failures
     assert _desktop_check_key("pytest -q") == _desktop_check_key("python -m pytest --disable-warnings")
     assert _desktop_check_key("npm test -- --silent") != _desktop_check_key("npm test")
+    assert _desktop_check_key("npm -v test") is None
+    assert _desktop_check_key("npm -s test") == _desktop_check_key("npm test")
+    assert _desktop_check_key("npm test --loglevel=silent") == _desktop_check_key("npm test")
+    assert _desktop_check_key("cd web&&npm test") == _desktop_check_key("cd web && npm test")
     assert _desktop_check_key("npm --silent test") == _desktop_check_key("npm test")
     _record_desktop_check(failures, _desktop_check_key("npm run build && cd web && npm test"), 1)
     _record_desktop_check(failures, _desktop_check_key("npm run build && npm test"), 0)

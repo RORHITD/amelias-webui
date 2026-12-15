@@ -15188,17 +15188,19 @@ def _validate_session_toolsets_shape(toolsets):
 def _resolve_new_session_workspace(body, visible_prev_session_id):
     """Resolve a new-session workspace, recovering only verified inheritance."""
     candidate = body.get("workspace")
-    if not candidate:
-        return None
-    if (
-        body.get("workspace_inherited_from_prev_session") is not True
-        or not visible_prev_session_id
-    ):
-        return str(resolve_trusted_workspace(candidate))
+    if body.get("workspace_inherited_from_prev_session") is not True or not visible_prev_session_id:
+        return str(resolve_trusted_workspace(candidate)) if candidate else None
     try:
         previous_session = get_session(visible_prev_session_id, metadata_only=True)
     except KeyError:
-        return str(resolve_trusted_workspace(candidate))
+        return str(resolve_trusted_workspace(candidate)) if candidate else None
+    bound_workspace = desktop_bound_project_workspace(previous_session, candidate)
+    if bound_workspace is not None:
+        if body.get("project_id") != previous_session.project_id:
+            raise ValueError("This conversation belongs to a different project. Reopen its project to continue.")
+        return bound_workspace
+    if not candidate:
+        return None
     if str(getattr(previous_session, "workspace", None) or "") != str(candidate):
         return str(resolve_trusted_workspace(candidate))
     workspace, _recovered = resolve_implicit_workspace_with_recovery(
