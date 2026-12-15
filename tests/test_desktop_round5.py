@@ -499,6 +499,10 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
         assert "desktop_build_incomplete" in str(errors[0])
         assert "KeyError" not in str(errors[0])
         assert persisted["messages"][-1]["paid_help_cents"] == pytest.approx(1.25)
+        if fast_partial:
+            draft = "Made one of three pages."
+            assert sum(row.get("content") == draft for row in persisted["messages"]) == 1
+            assert draft in str(errors[0])
         return
     if exhausted:
         assert all(event != "done" for event, _ in q.queue)
@@ -1009,3 +1013,38 @@ def test_desktop_preflight_uses_effective_file_limit(monkeypatch):
     monkeypatch.setenv("AMELIA_DESKTOP", "1")
     monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 1_048_576)
     assert "maxUploadBytes:1048576" in routes._render_index_shell_base()
+
+@pytest.mark.parametrize("rerun", ["npm --loglevel silent test", "npm test --loglevel silent"])
+def test_npm_output_level_does_not_change_check_identity(rerun):
+    from api.streaming import _desktop_check_key, _record_desktop_check
+
+    failures = {}
+    _record_desktop_check(failures, _desktop_check_key("npm test", "web"), 1)
+    _record_desktop_check(failures, _desktop_check_key(rerun, "web"), 0)
+    assert not failures
+
+
+def test_npm_prefix_and_workspace_are_kept_in_check_identity():
+    from api.streaming import _desktop_check_key as key
+
+    assert key("npm --prefix web test") == key("npm test", "web")
+    assert key("npm --workspace app test") == key("npm test -w app")
+    assert key("npm --workspace app test") != key("npm test")
+    assert key("npm test -- --workspace app") != key("npm --workspace app test")
+    assert key("npm test -- --help") == (".", "npm", "test", "--", "--help")
+
+
+def test_paid_decision_without_note_keeps_partial_build_incomplete():
+    from threading import Event
+    from types import SimpleNamespace
+    from api.desktop_paid_help import run_with_paid_help
+
+    result = run_with_paid_help(
+        SimpleNamespace(choose=lambda *_: None, notes=[]),
+        Event(), "local", "Build three pages", "session", "project",
+        run_local=lambda: {"status": "partial", "final_response": "Made one page."},
+        run_paid=lambda *_: pytest.fail("Paid work was not authorized"),
+        notice=lambda *_: pytest.fail("No takeover was authorized"),
+        looped=lambda: False, tool_limit=lambda _: False, has_reply=lambda _: True,
+    )
+    assert result["_desktop_build_incomplete"] is True

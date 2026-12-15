@@ -381,6 +381,6 @@ def run_with_paid_help(help_turn, cancelled, local_model, task, session_id, proj
             result, reason = run(partial(run_paid, route, continuation_prompt(reason)))
     if failure is not None and not cancelled.is_set() and not help_turn.notes:
         raise failure
-    if reason and help_turn.notes and not cancelled.is_set() and isinstance(result, dict):
+    if reason and not cancelled.is_set() and isinstance(result, dict):
         return {**result, "_desktop_build_incomplete": True}
     return result

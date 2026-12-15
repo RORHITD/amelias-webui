@@ -8861,7 +8861,10 @@ def _desktop_check_key(command, workdir=None):
         return tuple(checks) or None
     if words[:2] in (["python", "-m"], ["python3", "-m"]):
         words = words[2:]
-    if not words or any(word in {"||", ";", "|", "--version", "-V", "--help", "-h"} for word in words):
+    if not words or any(word in {"||", ";", "|"} for word in words):
+        return None
+    option_end = words.index("--") if "--" in words else len(words)
+    if any(word in {"--version", "-V", "--help", "-h"} for word in words[:option_end]):
         return None
     if words[:1] == ["npx"]:
         words = words[1:]
@@ -8872,10 +8875,27 @@ def _desktop_check_key(command, workdir=None):
         options = words[1:separator]
         if any(word in {"-v", "--version"} for word in options):
             return None
-        words = [words[0], *(
-            word for word in options
-            if word not in {"-s", "--silent"} and not word.startswith("--loglevel=")
-        ), *words[separator:]]
+        operation = ["npm"]
+        targets = []
+        options = iter(options)
+        for word in options:
+            option, equals, value = word.partition("=")
+            if option == "--loglevel":
+                if not equals:
+                    next(options, None)
+            elif word in {"-s", "--silent"}:
+                continue
+            elif option in {"--prefix", "--workspace", "-w"}:
+                value = value if equals else next(options, None)
+                if not value:
+                    return None
+                if option == "--prefix":
+                    directory = (os.path.normpath(os.path.join(directory[0], value)),)
+                else:
+                    targets.append("--workspace=" + value)
+            else:
+                operation.append(word)
+        words = [*operation, *targets, *words[separator:]]
     if words[0] in {"npm", "pnpm", "yarn", "bun"}:
         while words[1:2] and words[1] in {"--silent", "--quiet", "--verbose", "-q", "-v"}:
             del words[1]
@@ -11892,13 +11912,19 @@ def _run_agent_streaming(
                                 stream_id,
                                 active_turn_identity=_active_turn_identity,
                             )
-                            _append_result_partial_on_error(
+                            retained_partial = _append_result_partial_on_error(
                                 s,
                                 result,
                                 _result_partial_pre_call_context,
                                 msg_text,
                                 active_turn_identity=_active_turn_identity,
                             )
+                            if result.get("_desktop_build_incomplete") and retained_partial is None:
+                                draft = result.get("final_response")
+                                if isinstance(draft, str) and (partial := _build_partial_message(draft, None, None)):
+                                    _upsert_current_turn_partial(
+                                        s.messages, partial, active_turn_identity=_active_turn_identity,
+                                    )
                         except Exception:
                             logger.debug("Failed to snapshot partials on error for %s", stream_id, exc_info=True)
                         _error_content = (
