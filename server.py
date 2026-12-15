@@ -544,7 +544,35 @@ def _abort_if_already_serving(host: str, port: int) -> None:
         pass
 
 
+def _lock_conversations(directory):
+    """Keep an exclusive lock on the conversation directory for this process."""
+    directory.mkdir(parents=True, exist_ok=True)
+    lock = (directory / ".server.lock").open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        lock.close()
+        raise RuntimeError(
+            "Another server may be using these conversations. "
+            "Wait for its work to finish, close that server, and retry setup."
+        ) from exc
+    return lock
+
+
 def main() -> None:
+    with _lock_conversations(SESSION_DIR):
+        _serve()
+
+
+def _serve() -> None:
     from api.config import print_startup_config, verify_hermes_imports, _HERMES_FOUND
 
     _ignore_sigpipe()

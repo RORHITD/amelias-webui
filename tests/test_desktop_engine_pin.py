@@ -1,0 +1,70 @@
+import subprocess
+from unittest.mock import Mock
+
+import pytest
+
+import bootstrap
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("allow_install", [False, True])
+def test_old_engine_repair_requires_a_managed_checkout_and_install_permission(
+    monkeypatch, tmp_path, managed, allow_install
+):
+    home = tmp_path / "home"
+    agent = home / ".hermes" / "hermes-agent"
+    agent.mkdir(parents=True)
+    monkeypatch.setattr(bootstrap.Path, "home", lambda: home)
+    monkeypatch.delenv("HERMES_HOME", raising=False)
+    monkeypatch.delenv("HERMES_INSTALL_DIR", raising=False)
+    monkeypatch.delenv("INSTALL_DIR", raising=False)
+    replies = {
+        ("remote", "get-url", "origin"): "https://github.com/RORHITD/amelias-agent.git",
+        ("rev-parse", "--show-toplevel"): str(agent),
+        ("status", "--porcelain", "--untracked-files=all"): "" if managed else " M run_agent.py",
+    }
+    monkeypatch.setattr(subprocess, "check_output", lambda args, **kwargs: replies[tuple(args[3:])])
+    checker = Mock(side_effect=[bootstrap.EngineTooOld("too old"), None])
+    installer = Mock()
+    monkeypatch.setattr(bootstrap, "check_engine_is_tested", checker)
+    monkeypatch.setattr(bootstrap, "install_hermes_agent", installer)
+
+    if managed and allow_install:
+        bootstrap.check_or_repair_engine(agent, allow_install=True)
+        installer.assert_called_once_with()
+        assert checker.call_count == 2
+    else:
+        with pytest.raises(bootstrap.EngineTooOld):
+            bootstrap.check_or_repair_engine(agent, allow_install=allow_install)
+        installer.assert_not_called()
+
+
+def test_conversation_lock_prevents_recovery_until_the_owner_exits(monkeypatch, tmp_path):
+    import server
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(sessions, target_is_directory=True)
+    monkeypatch.setattr(server, "SESSION_DIR", alias)
+    serve = Mock()
+    monkeypatch.setattr(server, "_serve", serve)
+
+    with server._lock_conversations(sessions):
+        with pytest.raises(RuntimeError, match="Another server"):
+            server.main()
+        serve.assert_not_called()
+
+    server.main()
+    serve.assert_called_once_with()
+
+def test_untested_engine_override_still_skips_repair(monkeypatch, tmp_path):
+    agent = tmp_path / "agent"
+    (agent / "hermes_cli").mkdir(parents=True)
+    (agent / "hermes_cli" / "__init__.py").write_text('__version__ = "0.0.1"')
+    monkeypatch.setenv(bootstrap.OVERRIDE_UNTESTED_ENGINE, "1")
+    installer = Mock()
+    monkeypatch.setattr(bootstrap, "install_hermes_agent", installer)
+
+    bootstrap.check_or_repair_engine(agent, allow_install=True)
+    installer.assert_not_called()

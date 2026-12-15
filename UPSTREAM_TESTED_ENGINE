@@ -35,12 +35,14 @@ max = 0.20.6
 # CI clones `max_ref` and runs the symbol contract against it, which is what makes
 # the gate meaningful on a machine that has no engine installed.
 max_ref = v2026.8.27
+max_ref_commit = 5fc308a70719a83cccdbba4c0e39c23f5a8239d5
+install_commit = 39222855f837af427c011ad4be67e55649d0497d
+installer_sha256 = e34477e52971f344abfdb5b1eb53e84dea6fda7b69dc34058ca7ea61540fae31
 
 # Log
 # ---
 # 0.20.4  tested 2026-12-14. This is the version the installer bootstrap.py runs
-#         actually installs: RORHITD/amelias-agent (INSTALLER_URL) is a pinned
-#         snapshot of upstream at 0.20.4, so with min = 0.20.5 every fresh desktop
+#         previously installed from RORHITD/amelias-agent. With min = 0.20.5 every fresh desktop
 #         install was refused here and the bundled server never started (seen on
 #         a real fresh install: empty HOME, Finder PATH, built desktop app).
 #         Checked: `check_engine_contract.py --mode symbols` against a clone of

@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import os
 import platform
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -19,7 +21,7 @@ import webbrowser
 from pathlib import Path
 
 
-INSTALLER_URL = "https://raw.githubusercontent.com/RORHITD/amelias-agent/master/scripts/install.sh"
+INSTALLER_URL = "https://raw.githubusercontent.com/RORHITD/amelias-agent/{commit}/scripts/install.sh"
 
 # Lets someone deliberately run an engine version this WebUI has not been tested
 # against. Same name the checker and UPSTREAM_TESTED_ENGINE use.
@@ -362,19 +364,72 @@ def install_hermes_agent() -> None:
             "Auto-install is not supported on native Windows. "
             "Install hermes-agent manually first."
         )
-    info(f"Hermes Agent not found. Attempting install via {INSTALLER_URL}")
-    subprocess.run(
-        ["/bin/bash", "-lc", f"curl -fsSL {INSTALLER_URL} | bash"], check=True
-    )
+    pin = {}
+    for line in (REPO_ROOT / "UPSTREAM_TESTED_ENGINE").read_text().splitlines():
+        if line.strip() and not line.lstrip().startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            pin[key.strip()] = value.strip()
+    commit = pin.get("install_commit", "")
+    digest = pin.get("installer_sha256", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise RuntimeError("The build tools installer pin is missing or invalid.")
+    url = INSTALLER_URL.format(commit=commit)
+    with tempfile.TemporaryDirectory(prefix="hermes-install-") as directory:
+        installer = Path(directory) / "install.sh"
+        with urllib.request.urlopen(url, timeout=60) as response:
+            installer.write_bytes(response.read())
+        if hashlib.sha256(installer.read_bytes()).hexdigest() != digest:
+            raise RuntimeError("The build tools download did not match the verified installer. Retry setup.")
+        subprocess.run(
+            ["/bin/bash", str(installer), "--commit", commit, "--skip-setup"],
+            stdin=subprocess.DEVNULL, check=True
+        )
+
+
+class EngineTooOld(RuntimeError):
+    pass
+
+
+def _is_clean_managed_engine(agent_dir: Path | None) -> bool:
+    managed = Path.home() / ".hermes" / "hermes-agent"
+    if agent_dir is None or agent_dir.absolute() != managed or managed.resolve() != managed:
+        return False
+    if os.getenv("HERMES_INSTALL_DIR") or os.getenv("INSTALL_DIR") or os.getenv("HERMES_HOME"):
+        # The repair must target the checkout we just inspected.
+        return False
+    try:
+        def git(*args):
+            return subprocess.check_output(
+                ["git", "-C", str(managed), *args], text=True, timeout=10,
+                stderr=subprocess.DEVNULL,
+            ).strip()
+
+        origin = git("remote", "get-url", "origin").removesuffix(".git").lower()
+        return (
+            Path(git("rev-parse", "--show-toplevel")) == managed
+            and origin in {
+                "https://github.com/rorhitd/amelias-agent",
+                "git@github.com:rorhitd/amelias-agent",
+                "ssh://git@github.com/rorhitd/amelias-agent",
+            }
+            and not git("status", "--porcelain", "--untracked-files=all")
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def check_or_repair_engine(agent_dir: Path | None, *, allow_install: bool) -> None:
+    try:
+        check_engine_is_tested(agent_dir)
+    except EngineTooOld:
+        if not allow_install or not _is_clean_managed_engine(agent_dir):
+            raise
+        install_hermes_agent()
+        check_engine_is_tested(agent_dir)
 
 
 def check_engine_is_tested(agent_dir: Path | None) -> None:
     """Refuse to start on an engine version nobody has run this WebUI against.
-
-    `install_hermes_agent()` pipes the upstream installer into bash, which means
-    it installs whatever shipped that morning. Upstream ships on the order of
-    5,000 commits per minor release, so without this two people who onboard a
-    week apart get materially different engines and nothing records which.
 
     Deliberately a refusal with a named override rather than a warning: a
     warning printed during a noisy first-run bootstrap is a warning nobody
@@ -420,9 +475,10 @@ def check_engine_is_tested(agent_dir: Path | None) -> None:
 
     for line in problems:
         warn(line.rstrip())
-    raise RuntimeError(
+    error = EngineTooOld if any(p.startswith("ENGINE TOO OLD") for p in problems) else RuntimeError
+    raise error(
         "Refusing to start on an untested Hermes Agent version. "
-        f"See UPSTREAM_TESTED_ENGINE, or set {OVERRIDE_UNTESTED_ENGINE}=1."
+        f"{problems[0]}. See UPSTREAM_TESTED_ENGINE, or set {OVERRIDE_UNTESTED_ENGINE}=1."
     )
 
 
@@ -632,7 +688,7 @@ def main() -> int:
         install_hermes_agent()
         agent_dir = discover_agent_dir()
 
-    check_engine_is_tested(agent_dir)
+    check_or_repair_engine(agent_dir, allow_install=not args.skip_agent_install)
 
     python_exe = ensure_python_has_webui_deps(discover_launcher_python(agent_dir), agent_dir)
     state_dir = Path(

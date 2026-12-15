@@ -1,0 +1,23 @@
+name: Engine installer pin
+
+on:
+  pull_request:
+  push:
+    branches: [main, master, release/desktop-0.2.7]
+  schedule:
+    - cron: '26 8 * * 1'
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify engine revision and installer
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" == schedule ]]; then
+            bash scripts/check_engine_install_pin.sh --branches
+          else
+            bash scripts/check_engine_install_pin.sh
+          fi

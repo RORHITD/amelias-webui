@@ -116,7 +116,7 @@ class TestBootstrapWindowsUnblock:
         with pytest.raises(RuntimeError, match="not supported on native Windows"):
             import_bootstrap.install_hermes_agent()
 
-    def test_install_hermes_agent_allowed_in_wsl(self, import_bootstrap, monkeypatch):
+    def test_install_hermes_agent_allowed_in_wsl(self, import_bootstrap, monkeypatch, tmp_path):
         """WSL should still be able to auto-install (it has /bin/bash) — the
         Windows guard must NOT fire. Stub subprocess.run so the test proves the
         guard was passed without actually launching the real installer."""
@@ -127,10 +127,25 @@ class TestBootstrapWindowsUnblock:
             import_bootstrap.subprocess, "run",
             lambda *a, **kw: run_calls.append((a, kw)),
         )
+        from io import BytesIO
+        import hashlib
+
+        payload = b"installer fixture"
+        monkeypatch.setattr(import_bootstrap, "REPO_ROOT", tmp_path)
+        commit = "a" * 40
+        (tmp_path / "UPSTREAM_TESTED_ENGINE").write_text(
+            f"install_commit = {commit}\ninstaller_sha256 = {hashlib.sha256(payload).hexdigest()}\n"
+        )
+        monkeypatch.setattr(import_bootstrap.urllib.request, "urlopen", lambda *a, **kw: BytesIO(payload))
         # Must NOT raise the native-Windows guard; instead it reaches the
         # (stubbed) install subprocess.
         import_bootstrap.install_hermes_agent()
-        assert len(run_calls) == 1, "WSL install should reach the install subprocess"
+        assert len(run_calls) == 1
+        assert run_calls[0][0][0][2:] == ["--commit", commit, "--skip-setup"]
+        monkeypatch.setattr(import_bootstrap.urllib.request, "urlopen", lambda *a, **kw: BytesIO(b"wrong"))
+        with pytest.raises(RuntimeError, match="did not match"):
+            import_bootstrap.install_hermes_agent()
+        assert len(run_calls) == 1
 
 
 class TestBootstrapForegroundWindows:

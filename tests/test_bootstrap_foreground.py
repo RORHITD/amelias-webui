@@ -249,8 +249,9 @@ class TestMainForegroundRouting:
         (tmp_path / "agent").mkdir(parents=True, exist_ok=True)
         return bs
 
-    def test_default_path_uses_popen(self, stub_main_dependencies, clean_env, monkeypatch):
+    def test_default_path_uses_popen(self, stub_main_dependencies, clean_env, monkeypatch, tmp_path):
         bs = stub_main_dependencies
+        monkeypatch.setenv("HERMES_WEBUI_STATE_DIR", str(tmp_path))
         monkeypatch.setattr(sys, "argv", ["bootstrap.py", "--no-browser"])
 
         execv_calls = []
@@ -435,6 +436,7 @@ class TestForegroundEnvAndCwd:
         bs, _agent_dir = setup
         workspace = tmp_path / "workspace-win"
         workspace.mkdir()
+        monkeypatch.setenv("HERMES_WEBUI_STATE_DIR", str(tmp_path))
         monkeypatch.setenv("HERMES_WEBUI_SERVER_CWD", str(workspace))
         monkeypatch.setattr(sys, "argv", ["bootstrap.py", "--foreground"])
         monkeypatch.setattr(sys, "platform", "win32")
