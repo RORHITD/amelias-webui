@@ -168,6 +168,15 @@ _REASONS = (
 )
 
 
+def terminal_stop(result, *, loop_interrupt=False):
+    if not isinstance(result, dict):
+        return False
+    statuses = {str(result.get(key) or "").strip().lower() for key in ("status", "state")}
+    if result.get("cancelled") or statuses.intersection({"cancelled", "canceled"}):
+        return True
+    return not loop_interrupt and (bool(result.get("interrupted")) or "interrupted" in statuses)
+
+
 def classify_result(result) -> str | None:
     """Why a finished turn counts as the model struggling, or None.
 
@@ -177,7 +186,7 @@ def classify_result(result) -> str | None:
     if not isinstance(result, dict):
         return None
     status = str(result.get("status") or result.get("state") or "").strip().lower()
-    if status in ("cancelled", "interrupted") or result.get("interrupted") or result.get("cancelled"):
+    if terminal_stop(result):
         return None
     unfinished = (
         result.get("completed") is False

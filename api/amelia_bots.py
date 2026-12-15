@@ -805,8 +805,10 @@ def discover_local_models() -> list[dict]:
     desktop = os.environ.get("AMELIA_DESKTOP") == "1"
     for provider_id, default_base in _local_candidates():
         base = _configured_base_url(provider_id) or default_base
-        if desktop and not _is_loopback(base):
-            continue
+        if desktop:
+            if not _is_loopback(base):
+                continue
+            base = base.rstrip("/").removesuffix("/v1")
         if base in seen_urls:
             continue
         models = _probe_openai_compat(base)

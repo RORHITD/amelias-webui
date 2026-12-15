@@ -11658,6 +11658,8 @@ def _run_agent_streaming(
                             _error_message['provider_details_label'] = 'Interruption details'
                         elif _err_type == 'tool_limit_reached':
                             _error_message['provider_details_label'] = 'Terminal state details'
+                        if _desktop_local_only:
+                            _error_message["_desktopRunId"] = stream_id
                         if desktop_help:
                             _error_message.update(desktop_help.receipt())
                         s.messages.append(_error_message)
@@ -11921,8 +11923,12 @@ def _run_agent_streaming(
                                 _dm['_firstTokenMs'] = _ttft_ms
                             if _used_model:
                                 _dm['_usedModel'] = _used_model
+                            if _desktop_local_only:
+                                _dm["_desktopRunId"] = stream_id
                             if desktop_help:
                                 _dm.update(desktop_help.receipt())
+                            elif _desktop_local_only:
+                                _dm["paid_help_cents"] = 0
                             break
                 # Persist context window data on the session so the context-ring
                 # indicator survives a page reload (#1318). Must run BEFORE
@@ -12997,6 +13003,8 @@ def _run_agent_streaming(
                     _error_message['provider_details_label'] = 'Cancellation details'
                 elif _exc_type == 'interrupted':
                     _error_message['provider_details_label'] = 'Interruption details'
+                if _desktop_local_only:
+                    _error_message["_desktopRunId"] = stream_id
                 if desktop_help:
                     _error_message.update(desktop_help.receipt())
                 s.messages.append(_error_message)

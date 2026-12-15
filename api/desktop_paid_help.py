@@ -25,6 +25,7 @@ from api.amelia_escalation import (
     policy_from_headers,
     rung_label,
     takeover_message,
+    terminal_stop,
 )
 
 _MAX_BODY = 2_000_000
@@ -80,7 +81,7 @@ def request_paid_help(headers, body):
     consented = body.get("turn_model")
     if not isinstance(consented, str) or len(consented) > 120:
         consented = None
-    return PaidHelp(policy, machine_token, origin, consented)
+    return PaidHelp(policy, machine_token, origin, consented, body.get("turn_budget_cents"))
 
 
 def _openai_stream(answer):
@@ -105,15 +106,16 @@ def _openai_stream(answer):
 
 
 class PaidHelp:
-    def __init__(self, policy, machine_token, origin, consented=None):
+    def __init__(self, policy, machine_token, origin, consented=None, approved_budget=None):
         self.policy = policy
         self._token = machine_token
         self._origin = origin
         self._consented = consented
+        self._approved_budget = approved_budget
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
         self.billed_cents = 0.0
+        self.billed_by_model = {}
         self.notes = []
-        self.attempted = False
         self.receipt_incomplete = False
         self.denied = False
         self.rung = None
@@ -146,6 +148,9 @@ class PaidHelp:
         """The accounts API decides the first rung and authorizes each climb."""
         if cancelled.is_set() or self.denied or (self.rung and not next_rung(self.policy, self.rung)):
             return None
+        if self._approved_budget is not None:
+            self.notes.append("Amelia couldn’t verify your approved limit. No paid help was started.")
+            return None
         status, answer = self._post("/v1/machines/next-model", {
             "token": self._token, "model": self._slug or ("local:" + local_model),
             "outcome": _OUTCOMES.get(reason, "error"), "task": task[:4000],
@@ -167,11 +172,10 @@ class PaidHelp:
         return climb_message(previous, allowed[rung]) if previous else takeover_message(allowed[rung], reason)
 
     def receipt(self):
-        if not self.notes and not self.attempted:
-            return {}
         return {
             "escalation_notes": list(self.notes),
-            "paid_help_model": rung_label(self.rung) if self.billed_cents else None,
+            "paid_help_model": ", ".join(self.billed_by_model) or None,
+            "paid_help_by_model": dict(self.billed_by_model),
             "paid_help_cents": self.billed_cents,
             "paid_help_receipt_pending": self.receipt_incomplete,
         }
@@ -215,7 +219,6 @@ class PaidHelp:
                     if closed.is_set() or cancelled.is_set() or relay.denied or relay.rung != rung:
                         self.send_error(409)
                         return
-                    relay.attempted = True
                     stream = body.pop("stream", False) is True
                     body.update(session=session_id, project=project_id)
                     status, answer = relay._post("/v1/machines/model", body, 185)
@@ -223,8 +226,11 @@ class PaidHelp:
                     if status == 200:
                         receipt = answer.get("_amelia")
                         amount = receipt.get("billedCents") if isinstance(receipt, dict) else None
-                        if isinstance(amount, (int, float)) and math.isfinite(amount) and amount >= 0:
+                        if type(amount) in (int, float) and math.isfinite(amount) and amount >= 0:
                             relay.billed_cents += amount
+                            if amount:
+                                label = rung_label(rung)
+                                relay.billed_by_model[label] = relay.billed_by_model.get(label, 0) + amount
                         else:
                             relay.receipt_incomplete = True
                         if note not in relay.notes:
@@ -292,9 +298,12 @@ def run_with_paid_help(help_turn, cancelled, local_model, task, session_id, proj
                 raise
             failure = exc
             return {"completed": False, "error": str(exc)}, reason
-        if looped():
+        loop_interrupt = looped()
+        if cancelled.is_set() or terminal_stop(result, loop_interrupt=loop_interrupt):
+            return result, None
+        if loop_interrupt:
             return result, "loop"
-        if isinstance(result, dict) and not result.get("interrupted") and not result.get("cancelled"):
+        if isinstance(result, dict):
             if tool_limit(result):
                 return result, "out_of_steps"
             why = classify_result(result)

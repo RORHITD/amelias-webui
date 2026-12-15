@@ -292,5 +292,79 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     assert persisted["model_provider"] == "custom:ollama"
     assert persisted["estimated_cost"] == pytest.approx(0.0125)
     assert [m["content"] for m in persisted["messages"] if m["role"] == "user"] == [prompt]
+    assert persisted["messages"][-1]["_desktopRunId"] == stream_id
     assert persisted["messages"][-1]["paid_help_model"] == "Fast"
     assert "taking over" in persisted["messages"][-1]["escalation_notes"][0]
+
+
+@pytest.mark.parametrize("result", [
+    {"status": "cancelled", "messages": []},
+    {"state": "interrupted"},
+    {"status": "partial", "state": "cancelled"},
+    {"cancelled": True},
+    {"interrupted": True},
+])
+def test_terminal_cancel_never_requests_paid_help(monkeypatch, result):
+    with accounts_stub([]) as (origin, requests):
+        helper = make_help(monkeypatch, origin)
+        assert finish(helper, lambda: result, lambda *_: pytest.fail("Paid dispatch")) == result
+        assert requests == []
+
+
+def test_desktop_discovery_normalizes_configured_api_suffix(monkeypatch):
+    from api import amelia_bots
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setattr(amelia_bots, "_local_candidates", lambda: [
+        ("lmstudio", "http://127.0.0.1:1234"),
+        ("other", "http://127.0.0.1:1234"),
+    ])
+    monkeypatch.setattr(amelia_bots, "_configured_base_url", lambda name:
+                        "http://127.0.0.1:1234/v1/" if name == "lmstudio" else None)
+    calls = []
+
+    def probe(base):
+        calls.append(base)
+        return ["local-model"]
+
+    monkeypatch.setattr(amelia_bots, "_probe_openai_compat", probe)
+    assert amelia_bots.discover_local_models() == [
+        {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234", "models": ["local-model"]},
+    ]
+    assert calls == ["http://127.0.0.1:1234"]
+
+
+def test_unenforceable_approved_budget_keeps_work_local(monkeypatch):
+    with accounts_stub([(200, {"to": "gpt-6-luna", "rung": "fast"})]) as (origin, requests):
+        helper = make_help(monkeypatch, origin, body={"turn_model": "gpt-6-luna", "turn_budget_cents": 1})
+        finish(helper, lambda: {"completed": False}, lambda *_: pytest.fail("Paid dispatch"))
+        assert requests == []
+        assert helper.receipt()["paid_help_cents"] == 0
+
+
+def test_receipt_only_names_models_with_confirmed_charges(monkeypatch):
+    with accounts_stub([(200, {"to": "gpt-6-luna", "rung": "fast"}),
+                        (200, {"to": "gpt-6.2-sol", "rung": "builder"})]) as (origin, _):
+        helper = make_help(monkeypatch, origin)
+
+        def paid(route, _):
+            if route["model"] == "builder":
+                return {"completed": False}
+            request = Request(route["base_url"] + "/chat/completions",
+                              data=b'{"model":"fast","messages":[]}',
+                              headers={"Authorization": "Bearer " + route["api_key"]})
+            with urlopen(request, timeout=2) as reply:
+                assert reply.status == 200
+            return {"completed": False}
+
+        finish(helper, lambda: {"completed": False}, paid)
+        assert helper.receipt()["paid_help_model"] == "Fast"
+        assert helper.receipt()["paid_help_by_model"] == {"Fast": 1.25}
+
+
+def test_successful_local_turn_has_explicit_zero_receipt(monkeypatch):
+    helper = make_help(monkeypatch, "http://127.0.0.1:1")
+    finish(helper, lambda: {"completed": True, "final_response": "Done"},
+           lambda *_: pytest.fail("Paid dispatch"))
+    assert helper.receipt()["paid_help_cents"] == 0
+    assert helper.receipt()["paid_help_receipt_pending"] is False
