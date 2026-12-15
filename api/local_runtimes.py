@@ -200,7 +200,7 @@ def resolve_desktop_route(model, provider=None, *, preferred_url=None, found=Non
         if prefix:
             hint, name = prefix[1].lower(), prefix[2]
     hint = hint.removeprefix("custom:").replace("-", "").replace(".", "")
-    if hint == "llamacpp":
+    if hint in {"llamacpp", "llamafile"}:
         hint = "mlx"
     if hint in {"", "auto", "default", "custom", "local"}:
         hint = None

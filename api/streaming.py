@@ -3297,6 +3297,15 @@ def _desktop_attachment_image_mime(attachment, path):
     return guessed if guessed.startswith("image/") else ""
 
 
+def _desktop_image_mime_from_header(raw):
+    for magic, types in _IMAGE_MAGIC.items():
+        if magic and raw.startswith(magic):
+            if magic == b"RIFF" and raw[8:12] != b"WEBP":
+                continue
+            return next(iter(types))
+    return ""
+
+
 def _desktop_image_complete(raw: bytes, mime: str) -> bool:
     """Require an image container with a readable pixel payload."""
     if not any(magic and raw.startswith(magic) and mime in types
@@ -3447,12 +3456,13 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
                     raise ValueError("attachment unavailable")
                 with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
                     raw = source.read(DESKTOP_ATTACHMENT_MAX_BYTES + 1)
+                mime = _desktop_image_mime_from_header(raw) or mime
                 valid = len(raw) <= DESKTOP_ATTACHMENT_MAX_BYTES and _desktop_image_complete(raw, mime)
             except (OSError, ValueError, RuntimeError):
                 valid = False
             if not valid:
                 raise ValueError(
-                    f"Your computer can't read {path.name}. Attach a PNG or JPEG under "
+                    f"Your computer can't read {path.name}. Attach a PNG under "
                     f"{DESKTOP_ATTACHMENT_MAX_BYTES:,} bytes and {DESKTOP_PHOTO_MAX_PIXELS:,} pixels."
                 )
             data = base64.b64encode(raw).decode("ascii")
@@ -8821,15 +8831,20 @@ def _desktop_check_key(command, workdir=None):
         words = shlex.split(command)
     except ValueError:
         return None
-    directory = (os.path.normpath(workdir),) if isinstance(workdir, str) and workdir else ()
+    directory = (os.path.normpath(workdir or "."),) if isinstance(workdir, (str, type(None))) else (".",)
     if len(words) >= 4 and words[0] == "cd" and words[2] == "&&":
         directory = (os.path.normpath(os.path.join(*directory, words[1])),)
         words = words[3:]
     if words[:2] in (["python", "-m"], ["python3", "-m"]):
         words = words[2:]
     if "&&" in words:
-        parts = command.split("&&")
-        keys = tuple(_desktop_check_key(part, workdir) for part in parts)
+        parts = [[]]
+        for word in words:
+            if word == "&&":
+                parts.append([])
+            else:
+                parts[-1].append(word)
+        keys = tuple(_desktop_check_key(shlex.join(part), directory[0]) for part in parts)
         return keys if all(keys) else None
     if not words or any(word in {"||", ";", "|", "--version", "-V", "--help", "-h"} for word in words):
         return None
@@ -8852,6 +8867,21 @@ def _desktop_check_key(command, workdir=None):
         separator = words.index("--")
         return directory + tuple(word for word in words[:separator] if word not in flags and not re.fullmatch(r"-[vq]+", word)) + tuple(words[separator:])
     return directory + tuple(word for word in words if word not in flags and not re.fullmatch(r"-[vq]+", word))
+
+
+def _record_desktop_check(failures, key, exit_code):
+    if not key:
+        return
+    operations = frozenset(key if isinstance(key[0], tuple) else (key,))
+    if exit_code:
+        failures[operations] = operations
+        return
+    for original, remaining in list(failures.items()):
+        remaining = remaining - operations
+        if remaining:
+            failures[original] = remaining
+        else:
+            del failures[original]
 
 
 def _apply_desktop_receipt(session, message, stream_id, receipt):
@@ -9384,6 +9414,10 @@ def _run_agent_streaming(
         # in the outer finally next to _clear_thread_env().
         _turn_session_identity_tokens = _set_turn_session_identity(session_id)
         s = get_session(session_id)
+        if desktop_help is not None and not getattr(s, "project_id", None):
+            desktop_help = None
+            with STREAMS_LOCK:
+                _DESKTOP_PAID_HELP_RUNS.pop(stream_id, None)
         _turn_pending_source = getattr(s, 'pending_user_source', None) or 'webui'
         _active_turn_identity = _active_turn_authority(s, stream_id, msg_text)
         update_active_run(stream_id, phase="running", session_id=session_id)
@@ -10190,10 +10224,7 @@ def _run_agent_streaming(
                                                     check_key = _desktop_check_key(
                                                         command_text, command.get("workdir"),
                                                     )
-                                                    if check_key and exit_code:
-                                                        _desktop_command_failures[check_key] = True
-                                                    elif check_key:
-                                                        _desktop_command_failures.pop(check_key, None)
+                                                    _record_desktop_check(_desktop_command_failures, check_key, exit_code)
                                         except (ValueError, TypeError):
                                             pass
                                     if len(_desktop_tool_results) > 10:
@@ -11139,8 +11170,9 @@ def _run_agent_streaming(
                                 "error": "One or more build checks are still failing."}
                     if reply:
                         if reply.startswith(("i can't ", "i can’t ", "i cannot ", "i’m unable to ", "i'm unable to ")):
-                            return {**result, "completed": False, "error": "The model refused the build."}
-                        if (not _desktop_tool_results and re.search(r"\bpaste (?:it|this|the code) into\b", reply)) or re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b|copy (?:this|the following)(?: code)? into\b)", reply):
+                            return {**result, "completed": False, "_desktop_build_incomplete": True,
+                                    "error": "The model refused the build."}
+                        if re.search(r"\bpaste (?:it|this|the code) into\b", reply) or re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b|copy (?:this|the following)(?: code)? into\b)", reply):
                             return {**result, "completed": False, "_desktop_build_incomplete": True,
                                     "error": "The model did not carry out the build."}
                     return result

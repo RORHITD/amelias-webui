@@ -24639,14 +24639,10 @@ def _handle_chat_start(handler, body, diag=None):
             return bad(handler, str(e))
         if os.environ.get("AMELIA_DESKTOP") == "1" and attachments:
             from api.desktop_document_readers import DESKTOP_FILE_MAX_COUNT, DESKTOP_PHOTO_MAX_COUNT
-            from api.streaming import _desktop_attachment_image_mime
+            from api.streaming import _desktop_attachment_image_mime, _desktop_image_mime_from_header
             from api.upload import _attachment_root, _session_attachment_dir
+            from api.workspace import open_anchored_fd
 
-            images = sum(bool(_desktop_attachment_image_mime(
-                attachment, Path(attachment.get("path") or "")
-            )) for attachment in attachments)
-            if images > DESKTOP_PHOTO_MAX_COUNT or len(attachments) - images > DESKTOP_FILE_MAX_COUNT:
-                return bad(handler, "Attach up to four photos and three files in one message.")
             try:
                 attachment_root = _attachment_root()
                 inbox = _session_attachment_dir(s.session_id, root=attachment_root)
@@ -24659,14 +24655,19 @@ def _handle_chat_start(handler, body, diag=None):
                     continue
                 try:
                     path = Path(raw_path).resolve(strict=True)
-                    allowed = (
-                        path.is_relative_to(inbox) if path.is_relative_to(attachment_root)
-                        else path.is_relative_to(root)
-                    )
+                    file_root = inbox if path.is_relative_to(attachment_root) else root
+                    with os.fdopen(open_anchored_fd(file_root, path, want_dir=False), "rb") as source:
+                        verified_mime = _desktop_image_mime_from_header(source.read(12))
+                    attachment["path"] = str(path)
+                    if verified_mime:
+                        attachment["mime"] = verified_mime
                 except (ValueError, OSError, RuntimeError):
-                    allowed = False
-                if not allowed:
                     return bad(handler, "This file is unavailable in this conversation. Attach it again.")
+            images = sum(bool(_desktop_attachment_image_mime(
+                attachment, Path(attachment.get("path") or "")
+            )) for attachment in attachments)
+            if images > DESKTOP_PHOTO_MAX_COUNT or len(attachments) - images > DESKTOP_FILE_MAX_COUNT:
+                return bad(handler, "Attach up to four photos and three files in one message.")
         requested_model = body.get("model") or s.model
         requested_provider = (
             body.get("model_provider")

@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from api.config import MAX_UPLOAD_BYTES, STATE_DIR
-from api.desktop_document_readers import DESKTOP_ATTACHMENT_MAX_BYTES
+from api.desktop_document_readers import desktop_upload_file_limit
 from api.helpers import j
 from api.models import get_session
 from api.profiles import _profiles_match, get_active_profile_name as _get_active_profile_name
@@ -46,7 +46,7 @@ def _max_extracted_bytes() -> int:
 _MAX_EXTRACTED_BYTES = 10 * MAX_UPLOAD_BYTES
 
 
-def parse_multipart(rfile, content_type, content_length) -> tuple:
+def parse_multipart(rfile, content_type, content_length, *, max_request_bytes=None) -> tuple:
     import re as _re, email.parser as _ep
     # Imported locally (not just module-level) so the function stays
     # self-contained — some tests exec() this function's source in an isolated
@@ -55,6 +55,8 @@ def parse_multipart(rfile, content_type, content_length) -> tuple:
         from api.config import MAX_UPLOAD_BYTES as _MAX_UPLOAD_BYTES
     except Exception:
         _MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+    if max_request_bytes is not None:
+        _MAX_UPLOAD_BYTES = max_request_bytes
     m = _re.search(r'boundary=([^;\s]+)', content_type)
     if not m:
         raise ValueError('No boundary in Content-Type')
@@ -204,6 +206,10 @@ def _write_office_upload_sidecar(workspace: Path, dest: Path, file_bytes: bytes)
         return {'error': error_message}
 
 
+def _upload_too_large(handler, limit):
+    return j(handler, {'error': f'Files must be {limit:,} bytes or smaller. Attach a smaller copy.'}, status=413)
+
+
 def handle_upload(handler):
     import traceback as _tb
     try:
@@ -211,17 +217,19 @@ def handle_upload(handler):
         content_length = int(handler.headers.get('Content-Length', 0) or 0)
         desktop = os.environ.get("AMELIA_DESKTOP") == "1"
         is_json = content_type.split(';')[0].strip().lower() == 'application/json'
-        # Allow base64 expansion and the surrounding filename, MIME and session fields.
-        encoded_limit = 4 * ((DESKTOP_ATTACHMENT_MAX_BYTES + 2) // 3) + 64 * 1024
-        request_limit = encoded_limit if desktop and is_json else MAX_UPLOAD_BYTES
+        file_limit = desktop_upload_file_limit() if desktop else MAX_UPLOAD_BYTES
+        request_limit = MAX_UPLOAD_BYTES
+        if desktop:
+            request_limit = (4 * ((file_limit + 2) // 3) if is_json else file_limit) + 64 * 1024
+        if content_length < 0:
+            raise ValueError('Invalid Content-Length (negative)')
         if content_length > request_limit:
-            if desktop and is_json:
-                limit = DESKTOP_ATTACHMENT_MAX_BYTES // 1_000_000
-                return j(handler, {'error': f'Files must be {limit} MB or smaller. Attach a smaller copy.'}, status=413)
-            return j(handler, {'error': f'File too large (max {MAX_UPLOAD_BYTES//1024//1024}MB)'}, status=413)
+            return _upload_too_large(handler, file_limit)
         if is_json:
             return _handle_upload_json(handler, content_length)
-        fields, files = parse_multipart(handler.rfile, content_type, content_length)
+        fields, files = parse_multipart(
+            handler.rfile, content_type, content_length, max_request_bytes=request_limit,
+        )
         session_id = fields.get('session_id', '')
         if 'file' not in files:
             return j(handler, {'error': 'No file field in request'}, status=400)
@@ -234,9 +242,8 @@ def handle_upload(handler):
             return j(handler, {'error': 'Session not found'}, status=404)
         if _reject_invisible_session(handler, s):
             return True
-        if desktop and len(file_bytes) > DESKTOP_ATTACHMENT_MAX_BYTES:
-            limit = DESKTOP_ATTACHMENT_MAX_BYTES // 1_000_000
-            return j(handler, {'error': f'Files must be {limit} MB or smaller. Attach a smaller copy.'}, status=413)
+        if desktop and len(file_bytes) > file_limit:
+            return _upload_too_large(handler, file_limit)
         safe_name = _sanitize_upload_name(filename)
         dest = _upload_destination(session_id, safe_name)
         dest.write_bytes(file_bytes)
@@ -272,11 +279,9 @@ def _handle_upload_json(handler, content_length: int):
         raw = _b64.b64decode(data, validate=True)
     except Exception:
         return j(handler, {'error': 'data must be base64'}, status=400)
-    decoded_limit = DESKTOP_ATTACHMENT_MAX_BYTES if os.environ.get("AMELIA_DESKTOP") == "1" else MAX_UPLOAD_BYTES
+    decoded_limit = desktop_upload_file_limit() if os.environ.get("AMELIA_DESKTOP") == "1" else MAX_UPLOAD_BYTES
     if len(raw) > decoded_limit:
-        limit_label = (DESKTOP_ATTACHMENT_MAX_BYTES // 1_000_000 if os.environ.get('AMELIA_DESKTOP') == '1'
-                       else MAX_UPLOAD_BYTES // 1024 // 1024)
-        return j(handler, {'error': f'File too large (max {limit_label}MB)'}, status=413)
+        return _upload_too_large(handler, decoded_limit)
     # Taking the basename means there is no path to traverse in the first
     # place -- a sanitiser that resolves the path first would happily accept
     # "sub/../../etc/x" through the right symlink.

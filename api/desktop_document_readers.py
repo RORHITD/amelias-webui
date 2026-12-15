@@ -14,12 +14,18 @@ DESKTOP_ARCHIVE_MAX_ENTRIES = 250
 DESKTOP_ARCHIVE_MAX_EXPANDED_BYTES = 24_000_000
 
 
+def desktop_upload_file_limit():
+    from api.config import MAX_UPLOAD_BYTES
+
+    return min(DESKTOP_ATTACHMENT_MAX_BYTES, MAX_UPLOAD_BYTES)
+
+
 def desktop_attachment_limits():
     from api.helpers import MAX_BODY_BYTES
 
     return {
         "chat_request_bytes": MAX_BODY_BYTES,
-        "per_file_bytes": DESKTOP_ATTACHMENT_MAX_BYTES,
+        "per_file_bytes": desktop_upload_file_limit(),
         "file_count": DESKTOP_FILE_MAX_COUNT,
         "photo_count": DESKTOP_PHOTO_MAX_COUNT,
         "per_file_text_chars": DESKTOP_FILE_MAX_CHARS,
