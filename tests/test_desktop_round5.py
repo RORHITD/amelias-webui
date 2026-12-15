@@ -733,14 +733,35 @@ def test_late_receipt_updates_only_its_run_and_counts_once(monkeypatch):
     assert len(saves) == 1
 
 
-def test_public_turn_cannot_dispatch_without_receipt_reconciliation(monkeypatch):
-    from api import desktop_paid_help
+def test_public_turn_cannot_dispatch_paid_help(monkeypatch):
+    from types import SimpleNamespace
 
-    monkeypatch.setattr(
-        desktop_paid_help, "request_paid_help",
-        lambda *_: pytest.fail("Paid relay enabled without receipt reconciliation"),
+    from api import desktop_paid_help, local_runtimes, routes
+
+    def paid_factory(*args):
+        pytest.fail("The public desktop route accessed the paid-help factory")
+
+    monkeypatch.setattr(desktop_paid_help, "request_reconcilable_paid_help", paid_factory)
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    session = SimpleNamespace(model="coding:7b", project_id="project")
+    monkeypatch.setattr(routes, "_agent_runtime_barrier_response", lambda **_: None)
+    monkeypatch.setattr(routes, "_get_or_materialize_session", lambda *_, **__: session)
+    monkeypatch.setattr(routes, "_get_active_profile_name", lambda: "default")
+    monkeypatch.setattr(routes, "_session_visible_to_active_profile", lambda *_: True)
+    monkeypatch.setattr(routes, "_resolve_chat_workspace_with_recovery", lambda *_: "/project")
+    monkeypatch.setattr(routes, "_read_profile_model_config", lambda *_: (None, None, {}))
+    monkeypatch.setattr(routes, "webui_gateway_chat_enabled", lambda _: False)
+    monkeypatch.setattr(routes, "compression_recovery_payload_for_session", lambda _: None)
+    monkeypatch.setattr(routes, "bad", lambda _, message, status=400: (status, message))
+    monkeypatch.setattr(local_runtimes, "detect", lambda: [])
+    starts = []
+    monkeypatch.setattr(routes, "_start_run", lambda *_, **kwargs: starts.append(kwargs))
+    response = routes._handle_chat_start(
+        SimpleNamespace(headers=policy_headers()),
+        {"session_id": "test", "model": "coding:7b", "message": "Build a website"},
     )
-    assert desktop_paid_help.request_reconcilable_paid_help(policy_headers(), {}) is None
+    assert response == (400, "Choose a model installed on this computer and try again.")
+    assert starts == []
 
 
 def test_desktop_receipt_moves_to_terminal_row_without_adding_cost_twice():
