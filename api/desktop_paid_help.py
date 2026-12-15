@@ -28,7 +28,7 @@ from api.amelia_escalation import (
     terminal_stop,
 )
 
-_MAX_BODY = 2_000_000
+from api.desktop_document_readers import DESKTOP_RELAY_MAX_BYTES as _MAX_BODY
 _OUTCOMES = {
     "tool_errors": "tool_error", "loop": "tool_error", "out_of_steps": "truncated",
     "context": "too_long", "refused": "refused", "timeout": "timeout",
@@ -61,6 +61,11 @@ def _api_origin():
     except ValueError:
         pass
     return ""
+
+
+def request_reconcilable_paid_help(headers, body):
+    """Keep desktop paid help dormant until Accounts can look up a lost receipt."""
+    return None
 
 
 def request_paid_help(headers, body):

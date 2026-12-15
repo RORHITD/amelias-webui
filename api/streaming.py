@@ -27,7 +27,9 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-from api.desktop_document_readers import DESKTOP_ATTACHMENT_MAX_BYTES
+from api.desktop_document_readers import (
+    DESKTOP_ATTACHMENT_MAX_BYTES, DESKTOP_FILE_MAX_CHARS, DESKTOP_TOTAL_MAX_CHARS,
+)
 from api.config import (
     get_config,
     STREAMS, STREAMS_LOCK, CANCEL_FLAGS, AGENT_INSTANCES, STREAM_PARTIAL_TEXT,
@@ -3356,7 +3358,7 @@ def _desktop_attachment_text(attachments, session_id, workspace=None):
             continue
         try:
             with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
-                raw = source.read(4_000_001)
+                raw = source.read(DESKTOP_ATTACHMENT_MAX_BYTES + 1)
             if len(raw) > DESKTOP_ATTACHMENT_MAX_BYTES:
                 raise ValueError("file is too large")
             suffix = path.suffix.lower()
@@ -3376,7 +3378,7 @@ def _desktop_attachment_text(attachments, session_id, workspace=None):
                 if "\x00" in content:
                     raise ValueError("binary file")
             total += len(content)
-            if len(content) > 100_000 or total > 300_000:
+            if len(content) > DESKTOP_FILE_MAX_CHARS or total > DESKTOP_TOTAL_MAX_CHARS:
                 raise OverflowError()
         except OverflowError:
             raise ValueError(f"{path.name} is too large to read here. Attach a smaller excerpt.") from None
@@ -3445,7 +3447,7 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
                 if root is None or not path.is_relative_to(root):
                     raise ValueError("attachment unavailable")
                 with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
-                    raw = source.read(4_000_001)
+                    raw = source.read(DESKTOP_ATTACHMENT_MAX_BYTES + 1)
                 if len(raw) > DESKTOP_ATTACHMENT_MAX_BYTES or not _desktop_image_complete(raw, mime):
                     raise ValueError("invalid image")
                 data = base64.b64encode(raw).decode("ascii")
@@ -8810,12 +8812,36 @@ DESKTOP_PAID_HELP_NOTICE: dict[str, str] = {}
 _DESKTOP_PAID_HELP_RUNS = {}
 
 
+def _desktop_check_key(command):
+    """Match common build checks across quiet and verbose reruns."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return None
+    if words[:2] in (["python", "-m"], ["python3", "-m"]):
+        words = words[2:]
+    if not words:
+        return None
+    if words[0] in {"pytest", "ruff", "mypy", "tsc"}:
+        return tuple(word for word in words if word not in {"-q", "--quiet", "-v", "--verbose"})
+    if words[:2] in (["cargo", "check"], ["cargo", "test"], ["npm", "test"],
+                    ["npm", "run"], ["make", "test"]):
+        return tuple(words)
+    return None
+
+
 def _apply_desktop_receipt(session, message, stream_id, receipt):
     if message.get("_desktopRunId") != stream_id:
         message["_desktopRunId"] = stream_id
     if receipt is None:
         return
     previous = message.get("paid_help_cents", 0)
+    for other in session.messages:
+        if (isinstance(other, dict) and other is not message
+                and other.get("_desktopRunId") == stream_id):
+            previous += other.get("paid_help_cents", 0)
+            for key in receipt:
+                other.pop(key, None)
     session.estimated_cost = (session.estimated_cost or 0) + (receipt["paid_help_cents"] - previous) / 100
     message.update(receipt)
 
@@ -10137,10 +10163,11 @@ def _run_agent_streaming(
                                                 exit_code = result.get("exit_code")
                                                 command_text = command.get("command")
                                                 if type(exit_code) is int and isinstance(command_text, str):
-                                                    if exit_code:
-                                                        _desktop_command_failures[command_text] = True
-                                                    else:
-                                                        _desktop_command_failures.pop(command_text, None)
+                                                    check_key = _desktop_check_key(command_text)
+                                                    if check_key and exit_code:
+                                                        _desktop_command_failures[check_key] = True
+                                                    elif check_key:
+                                                        _desktop_command_failures.pop(check_key, None)
                                         except (ValueError, TypeError):
                                             pass
                                     if len(_desktop_tool_results) > 10:
@@ -11069,22 +11096,22 @@ def _run_agent_streaming(
                         **_run_conversation_kwargs,
                         "user_message": continued_message,
                         "system_message": workspace_system_msg + "\n\n" + continuation,
-                    }), continuing=True)
+                    }))
 
-                def _check_build_result(result, *, continuing=False):
+                def _check_build_result(result):
                     if not isinstance(result, dict):
                         return result
                     _local_draft[0] = str(result.get("final_response") or "")
                     if not getattr(s, "project_id", None) or result.get("completed") is False or result.get("interrupted"):
                         return result
                     reply = _local_draft[0].strip().lower()
-                    if _desktop_command_failures or re.search(r"\b(?:tests|checks) failed\b", reply):
+                    if _desktop_command_failures:
                         return {**result, "completed": False, "_desktop_build_incomplete": True,
                                 "error": "Build checks failed."}
-                    if not _live_tool_calls or continuing:
+                    if reply:
                         if reply.startswith(("i can't ", "i can’t ", "i cannot ", "i’m unable to ", "i'm unable to ")):
                             return {**result, "completed": False, "error": "The model refused the build."}
-                        if re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b)", reply):
+                        if re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b)", reply):
                             return {**result, "completed": False, "_desktop_build_incomplete": True,
                                     "error": "The model did not carry out the build."}
                     return result
@@ -12430,13 +12457,15 @@ def _run_agent_streaming(
             usage = {
                 'input_tokens': input_tokens,
                 'output_tokens': output_tokens,
-                'estimated_cost': estimated_cost,
+                'estimated_cost': s.estimated_cost if desktop_help else estimated_cost,
                 'cache_read_tokens': cache_read_tokens,
                 'cache_write_tokens': cache_write_tokens,
                 'cache_hit_percent': cache_hit_percent,
                 'turn_cache_hit_percent': turn_cache_hit_percent,
                 'duration_seconds': round(_turn_duration_seconds, 3),
             }
+            if desktop_help:
+                usage["paid_help_receipt_pending"] = desktop_help.receipt()["paid_help_receipt_pending"]
             if _turn_tps is not None:
                 usage['tps'] = _turn_tps
             if _gateway_routing:

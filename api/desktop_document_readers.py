@@ -4,6 +4,22 @@ from __future__ import annotations
 import re
 
 DESKTOP_ATTACHMENT_MAX_BYTES = 4_000_000
+DESKTOP_FILE_MAX_COUNT = 3
+DESKTOP_PHOTO_MAX_COUNT = 4
+DESKTOP_FILE_MAX_CHARS = 100_000
+DESKTOP_TOTAL_MAX_CHARS = DESKTOP_FILE_MAX_COUNT * DESKTOP_FILE_MAX_CHARS
+DESKTOP_RELAY_MAX_BYTES = 2_000_000
+
+
+def desktop_attachment_limits():
+    return {
+        "per_file_bytes": DESKTOP_ATTACHMENT_MAX_BYTES,
+        "file_count": DESKTOP_FILE_MAX_COUNT,
+        "photo_count": DESKTOP_PHOTO_MAX_COUNT,
+        "per_file_text_chars": DESKTOP_FILE_MAX_CHARS,
+        "total_text_chars": DESKTOP_TOTAL_MAX_CHARS,
+        "paid_relay_request_bytes": DESKTOP_RELAY_MAX_BYTES,
+    }
 
 # ── Documents that are not text ──────────────────────────────────────────────
 #
@@ -379,7 +395,7 @@ if __name__ == "__main__":
     import sys
     import tempfile
 
-    limit = 100_000
+    limit = DESKTOP_FILE_MAX_CHARS
     suffix = sys.argv[1] if len(sys.argv) == 2 else ""
     if suffix not in DOC_SUFFIXES | {".zip"}:
         sys.exit(2)

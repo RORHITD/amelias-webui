@@ -12644,9 +12644,11 @@ def _handle_health(handler, parsed):
         "accept_loop": _accept_loop_health(handler),
     }
     if os.environ.get("AMELIA_DESKTOP") == "1":
-        from api.desktop_document_readers import DESKTOP_ATTACHMENT_MAX_BYTES
+        from api.desktop_document_readers import desktop_attachment_limits
 
-        payload["desktop_attachment_max_bytes"] = DESKTOP_ATTACHMENT_MAX_BYTES
+        limits = desktop_attachment_limits()
+        payload["desktop_attachment_max_bytes"] = limits["per_file_bytes"]
+        payload["desktop_attachment_limits"] = limits
         payload["amelia_desktop"] = 1
         payload["desktop_revision"] = os.environ.get("AMELIA_DESKTOP_BUNDLE_REVISION", "")
     if "oldest_run_age_seconds" in run_check:
@@ -24636,13 +24638,14 @@ def _handle_chat_start(handler, body, diag=None):
         except ValueError as e:
             return bad(handler, str(e))
         if os.environ.get("AMELIA_DESKTOP") == "1" and attachments:
+            from api.desktop_document_readers import DESKTOP_FILE_MAX_COUNT, DESKTOP_PHOTO_MAX_COUNT
             from api.streaming import _desktop_attachment_image_mime
             from api.upload import _attachment_root, _session_attachment_dir
 
             images = sum(bool(_desktop_attachment_image_mime(
                 attachment, Path(attachment.get("path") or "")
             )) for attachment in attachments)
-            if images > 4 or len(attachments) - images > 3:
+            if images > DESKTOP_PHOTO_MAX_COUNT or len(attachments) - images > DESKTOP_FILE_MAX_COUNT:
                 return bad(handler, "Attach up to four photos and three files in one message.")
             try:
                 attachment_root = _attachment_root()
@@ -24688,8 +24691,8 @@ def _handle_chat_start(handler, body, diag=None):
         desktop_turn = os.environ.get("AMELIA_DESKTOP") == "1"
         paid_help = None
         if desktop_turn and not gateway_chat_enabled and moa_config is None:
-            from api.desktop_paid_help import request_paid_help
-            paid_help = request_paid_help(getattr(handler, "headers", None), body)
+            from api.desktop_paid_help import request_reconcilable_paid_help
+            paid_help = request_reconcilable_paid_help(getattr(handler, "headers", None), body)
         if desktop_turn:
             from api.local_runtimes import best_pick, detect, resolve_desktop_route
 
