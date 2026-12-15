@@ -224,6 +224,11 @@ def resolve_desktop_route(model, provider=None, *, preferred_url=None, found=Non
         (model_id, f'custom:{runtime["provider"]}', runtime["base_url"])
         for runtime in runtimes for model_id in runtime["models"]
         if _desktop_model_label(model_id) == name
+        or (
+            runtime["provider"] == "ollama"
+            and model_id.endswith(":latest")
+            and name in (model_id.removesuffix(":latest"), _desktop_model_label(model_id.removesuffix(":latest")))
+        )
     ]
     unique = list(dict.fromkeys(aliases))
     return unique[0] if len(unique) == 1 else None

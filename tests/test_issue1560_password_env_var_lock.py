@@ -26,19 +26,26 @@ def _read(rel_path):
 # ── Backend (api/routes.py) ───────────────────────────────────────────────
 
 
-def test_get_settings_surfaces_password_env_var_flag():
-    """GET /api/settings handler must include `password_env_var: bool(env)`."""
-    src = _read('api/routes.py')
-    # Locate the GET /api/settings block (by handler comment + path string)
-    start = src.index('if parsed.path == "/api/settings":')
-    # Block ends at next top-level `if parsed.path == ...` or `if parsed.path.startswith`
-    end = src.index('if parsed.path', start + 50)
-    block = src[start:end]
+def test_get_settings_surfaces_password_env_var_flag(monkeypatch, tmp_path):
+    """An environment-managed password is visible to Settings and stays locked."""
+    from api import auth, config
+    from tests.test_auth_settings_safety import _get_settings, _post_settings
 
-    assert 'password_env_var' in block, \
-        'GET /api/settings must expose password_env_var so UI can disable the field'
-    assert 'HERMES_WEBUI_PASSWORD' in block, \
-        'GET /api/settings must read HERMES_WEBUI_PASSWORD env var'
+    monkeypatch.setattr(config, "SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.delenv("AMELIA_DESKTOP", raising=False)
+    monkeypatch.setenv("HERMES_WEBUI_PASSWORD", "environment-password")
+    auth._invalidate_password_hash_cache()
+    try:
+        payload, status = _get_settings()
+        assert status == 200
+        assert payload["password_env_var"] is True
+        assert payload["password_lock_message"] is None
+        for update in ({"_set_password": "new-password"}, {"_clear_password": True}):
+            response = _post_settings({**update, "_current_password": "environment-password"})
+            assert response.status == 409
+            assert "HERMES_WEBUI_PASSWORD" in response.json_body()["error"]
+    finally:
+        auth._invalidate_password_hash_cache()
 
 
 def test_post_settings_refuses_set_password_when_env_var_shadowed():

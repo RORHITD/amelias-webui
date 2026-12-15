@@ -1172,3 +1172,16 @@ def test_paid_decision_without_note_keeps_partial_build_incomplete():
         looped=lambda: False, tool_limit=lambda _: False, has_reply=lambda _: True,
     )
     assert result["_desktop_build_incomplete"] is True
+
+def test_desktop_resolves_only_a_unique_omitted_ollama_default_tag():
+    from api.local_runtimes import resolve_desktop_route
+
+    name = "qwen4-35b-a3b-abliterated"
+    model = f"orcarouter/{name}:latest"
+    base = "http://127.0.0.1:11434/v1"
+    runtime = {"provider": "ollama", "base_url": base, "models": [model]}
+    for requested in (name, f"orcarouter/{name}"):
+        assert resolve_desktop_route(requested, found=[runtime]) == (model, "custom:ollama", base)
+    runtime["models"].append(f"another/{name}:latest")
+    assert resolve_desktop_route(name, found=[runtime]) is None
+    assert resolve_desktop_route(model, found=[runtime]) == (model, "custom:ollama", base)
