@@ -257,7 +257,7 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
     assert not _desktop_image_complete(b"\xff\xd8\xff\xe0\xff\xd9", "image/jpeg")
 
 
-@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build"])
+@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
@@ -304,8 +304,19 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             used.append(self.model)
             messages = [{"role": "user", "content": prompt, "timestamp": 123.0}]
             if self.model == "coding:7b":
-                if attempt == "refused_build":
-                    return {"messages": messages, "completed": True, "final_response": "I can't build that."}
+                replies = {
+                    "refused_build": "I can't build that.",
+                    "instructions_only": "Here is how you could build it.",
+                    "apologetic_refusal": "Sorry, I cannot create websites.",
+                }
+                if attempt == "failed_checks":
+                    args = {"command": "pytest"}
+                    self.tool_start_callback("test-step", "terminal", args)
+                    self.tool_complete_callback("test-step", "terminal", args,
+                                                {"exit_code": 1, "output": "2 failed"})
+                    return {"messages": messages, "completed": True, "final_response": "Tests failed."}
+                if attempt in replies:
+                    return {"messages": messages, "completed": True, "final_response": replies[attempt]}
                 self.tool_start_callback("first-read", "read_file", {"path": "brief.txt"})
                 self.tool_complete_callback("first-read", "read_file", {"path": "brief.txt"}, "UNIQUE_RESULT")
                 for n in range(3):
@@ -343,7 +354,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
         finally:
             SESSION_AGENT_CACHE.pop(session.session_id, None)
     assert used == ([] if runtime_lost else ["coding:7b"]) + ["fast"] + (["builder"] if repeat_ids_on_fast else [])
-    expected = {"runtime_lost": "unreachable", "refused_build": "refused"}
+    expected = {"runtime_lost": "unreachable", "refused_build": "refused",
+                "instructions_only": "error", "apologetic_refusal": "error", "failed_checks": "error"}
     assert calls[0][2]["outcome"] == expected.get(attempt, "tool_error")
     persisted = json.loads((tmp_path / f"{session.session_id}.json").read_text())
     assert persisted["model"] == "coding:7b"
@@ -435,3 +447,78 @@ def test_successful_local_turn_has_explicit_zero_receipt(monkeypatch):
            lambda *_: pytest.fail("Paid dispatch"))
     assert helper.receipt()["paid_help_cents"] == 0
     assert helper.receipt()["paid_help_receipt_pending"] is False
+
+
+def test_advertised_path_model_label_requires_an_unambiguous_route():
+    from api.local_runtimes import resolve_desktop_route
+
+    first = {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1",
+             "models": [r"C:\models\reader.gguf"]}
+    second = {"provider": "jan", "base_url": "http://127.0.0.1:1337/v1",
+              "models": ["group/reader.gguf"]}
+    assert resolve_desktop_route("reader.gguf", found=[first]) == (
+        first["models"][0], "custom:lmstudio", first["base_url"],
+    )
+    assert resolve_desktop_route("reader.gguf", found=[first, second]) is None
+    assert resolve_desktop_route("reader.gguf", "jan", found=[first, second])[0] == "group/reader.gguf"
+
+
+def test_combined_images_that_cannot_fit_relay_stop_before_escalation():
+    from threading import Event
+    from api.desktop_paid_help import paid_help_message_fits, run_with_paid_help
+
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + "A" * 1_200_000}}
+    assert paid_help_message_fits([image])
+    result = run_with_paid_help(
+        object(), Event(), "local-vision", "Read these photos", "session", "project",
+        run_local=lambda: {"completed": False}, run_paid=None, notice=None,
+        looped=lambda: False, tool_limit=lambda _: False, has_reply=lambda _: False,
+        message=[image, image],
+    )
+    assert "Attach smaller copies or fewer files" in result["error"]
+
+
+def test_continuation_keeps_end_of_bounded_tool_result():
+    from api.desktop_paid_help import continued_tool_result
+
+    result = continued_tool_result("brief.txt:" + "a" * 10_000 + "RESULT_END")
+    assert len(result) <= 8192
+    assert result.startswith("brief.txt:")
+    assert result.endswith("RESULT_END")
+
+
+def test_project_creation_can_retry_only_its_scoped_request(tmp_path, monkeypatch):
+    from api.desktop_session import project_workspace
+    from uuid import uuid4
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    request = str(uuid4())
+    path = project_workspace("lost-reply", True, request_id=request)
+    assert project_workspace("lost-reply", True, request_id=request) == path
+    with pytest.raises(ValueError, match="already exists"):
+        project_workspace("lost-reply", True, request_id=str(uuid4()))
+    with pytest.raises(ValueError, match="already exists"):
+        project_workspace("lost-reply", True)
+
+
+def test_paid_help_announces_file_use_before_starting_engine(monkeypatch):
+    from api.desktop_paid_help import run_with_paid_help
+
+
+    seen = []
+    with accounts_stub([(200, {"to": "gpt-6-luna", "rung": "fast"})]) as (origin, requests):
+        helper = make_help(monkeypatch, origin)
+
+        def run_paid(route, continuation):
+            assert requests[0][0] == "/v1/machines/next-model"
+            assert len(requests) == 1
+            assert "Fast is taking over" in seen[0]
+            assert "relevant file content" in seen[0]
+            return {"completed": True, "final_response": "Finished"}
+
+        result = run_with_paid_help(
+            helper, Event(), "coding:7b", "Build", "session", "project",
+            run_local=lambda: {"completed": False}, run_paid=run_paid, notice=seen.append,
+            looped=lambda: False, tool_limit=lambda _: False, has_reply=lambda _: False,
+        )
+        assert result["completed"]

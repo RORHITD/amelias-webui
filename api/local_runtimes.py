@@ -37,6 +37,7 @@ from __future__ import annotations
 import logging
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -201,17 +202,32 @@ def resolve_desktop_route(model, provider=None, *, preferred_url=None, found=Non
         hint = None
     if not name or runs_elsewhere(name):
         return None
-    options = [
+    runtimes = [
         runtime for runtime in (detect() if found is None else found)
         if (not hint or runtime["provider"] == hint)
-        and name in runtime["models"]
         and _is_loopback(runtime["base_url"])
     ]
-    if not options:
-        return None
     preferred = str(preferred_url or "").rstrip("/")
-    runtime = next((option for option in options if option["base_url"] == preferred), options[0])
-    return name, f'custom:{runtime["provider"]}', runtime["base_url"]
+    exact = [runtime for runtime in runtimes if name in runtime["models"]]
+    if exact:
+        runtime = next((option for option in exact if option["base_url"] == preferred), exact[0])
+        return name, f'custom:{runtime["provider"]}', runtime["base_url"]
+
+    aliases = [
+        (model_id, f'custom:{runtime["provider"]}', runtime["base_url"])
+        for runtime in runtimes for model_id in runtime["models"]
+        if _desktop_model_label(model_id) == name
+    ]
+    unique = list(dict.fromkeys(aliases))
+    return unique[0] if len(unique) == 1 else None
+
+
+def _desktop_model_label(model_id):
+    parts = model_id.replace(chr(92), "/").split("/")
+    label = parts[-1]
+    if re.fullmatch(r"[0-9]+bit", label.strip().lower()) and len(parts) > 1 and parts[-2].strip():
+        label = parts[-2]
+    return label.strip()[:80].strip()
 
 
 def desktop_vision_model(route):

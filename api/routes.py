@@ -14564,6 +14564,11 @@ def handle_get(handler, parsed) -> bool:
             return True
         active = stream_id in STREAMS
         payload = {"active": active, "stream_id": stream_id, "replay_available": False}
+        if active and os.environ.get("AMELIA_DESKTOP") == "1":
+            from api.streaming import DESKTOP_PAID_HELP_NOTICE
+            notice = DESKTOP_PAID_HELP_NOTICE.get(stream_id)
+            if notice:
+                payload["paid_help_notice"] = notice
         try:
             journal = find_run_summary(stream_id) if stream_id else None
         except Exception:
@@ -15571,6 +15576,7 @@ def handle_post(handler, parsed) -> bool:
                 workspace = project_workspace(
                     body.get("project_id"), body.get("desktop_create_project") is True,
                     getattr(handler, "headers", {}).get("X-Amelia-Workspace"),
+                    body.get("desktop_create_request"),
                 )
             else:
                 workspace = _resolve_new_session_workspace(body, workspace_prev_session_id)

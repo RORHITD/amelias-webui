@@ -292,8 +292,29 @@ class PaidHelp:
             server.server_close()
 
 
+def continued_tool_result(raw, limit=8192):
+    """Keep the beginning and end of long output for a replacement model."""
+    if isinstance(raw, str):
+        text = raw
+    elif isinstance(raw, dict):
+        text = json.dumps(raw, ensure_ascii=False, default=str)
+    else:
+        text = str(raw or "")
+    if len(text) <= limit:
+        return text
+    marker = "\n[output omitted]\n"
+    half = (limit - len(marker)) // 2
+    return text[:half] + marker + text[-half:]
+
+
+def paid_help_message_fits(message):
+    """Reject a message that already exceeds the relay limit before engine overhead."""
+    return len(json.dumps({"messages": [{"role": "user", "content": message}]},
+                          ensure_ascii=False).encode()) < _MAX_BODY
+
+
 def run_with_paid_help(help_turn, cancelled, local_model, task, session_id, project_id,
-                       *, run_local, run_paid, notice, looped, tool_limit, has_reply):
+                       *, run_local, run_paid, notice, looped, tool_limit, has_reply, message=None):
     """Run the local model and resume the same task only on authorized rungs."""
     if cancelled.is_set():
         return {"interrupted": True}
@@ -330,10 +351,14 @@ def run_with_paid_help(help_turn, cancelled, local_model, task, session_id, proj
         return result, None
 
     result, reason = run(run_local)
+    if reason and message is not None and not paid_help_message_fits(message):
+        error = "These files are too large for paid help. Attach smaller copies or fewer files and try again."
+        return {"completed": False, "error": error, "final_response": error}
     while reason and not cancelled.is_set():
         note = help_turn.choose(local_model, task, reason, cancelled)
         if not note or cancelled.is_set():
             break
+        notice(note + " Paid help may receive your prompt and relevant file content.")
         with help_turn.engine_route(cancelled, session_id, project_id, note, notice) as route:
             if cancelled.is_set():
                 break

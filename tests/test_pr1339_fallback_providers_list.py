@@ -108,6 +108,7 @@ def test_fallback_chain_order_and_desktop_suppression(monkeypatch):
         namespace = {
             "os": SimpleNamespace(environ={"AMELIA_DESKTOP": "1"} if desktop else {}),
             "_desktop_local_only": desktop,
+            "_desktop_runtime_unavailable": False,
             "resolved_provider": "ollama",
             "resolved_base_url": "http://127.0.0.1:11434",
             "resolved_model": "local-model",
