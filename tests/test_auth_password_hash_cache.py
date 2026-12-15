@@ -302,3 +302,25 @@ class TestPasswordCacheInvalidation(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_desktop_password_comes_from_the_local_file(monkeypatch, tmp_path):
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setenv("HERMES_WEBUI_PASSWORD", "stale")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    settings = {}
+    monkeypatch.setattr(auth, "load_settings", lambda: settings)
+    monkeypatch.setattr(auth, "_hash_password", lambda password: "hash:" + password)
+    try:
+        auth._invalidate_password_hash_cache()
+        assert auth.get_password_hash() is None
+        settings["password_hash"] = "saved-settings-hash"
+        auth._invalidate_password_hash_cache()
+        assert auth.get_password_hash() == "saved-settings-hash"
+        password_file = tmp_path / ".amelia" / "local-password"
+        password_file.parent.mkdir()
+        password_file.write_bytes(b"correct password \r\nignored\n")
+        auth._invalidate_password_hash_cache()
+        assert auth.get_password_hash() == "hash:correct password "
+    finally:
+        auth._invalidate_password_hash_cache()

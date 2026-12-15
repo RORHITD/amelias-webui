@@ -405,16 +405,26 @@ _AUTH_HASH_CACHE: str | None = None
 
 def _invalidate_password_hash_cache() -> None:
     """Invalidate the in-process password hash cache so the next call to
-    get_password_hash() re-reads from settings.json or the env var."""
+    get_password_hash() re-reads the configured password source."""
     global _AUTH_HASH_COMPUTED, _AUTH_HASH_CACHE
     with _AUTH_HASH_LOCK:
         _AUTH_HASH_COMPUTED = False
         _AUTH_HASH_CACHE = None
 
 
+def _desktop_local_password() -> str:
+    path = Path.home() / ".amelia" / "local-password"
+    try:
+        with path.open(encoding="utf-8") as stream:
+            return stream.readline().rstrip("\r\n")
+    except (OSError, UnicodeError):
+        return ""
+
+
 def get_password_hash() -> str | None:
     """Return the active password hash, or None if auth is disabled.
-    Priority: env var > settings.json.
+    Desktop reads its local password file and standalone reads the environment.
+    Both retain a password hash saved in settings.json when neither supplies a password.
 
     The hash is computed once and cached for the lifetime of the process.
     PBKDF2-600k takes ~1 s and is called on nearly every HTTP request via
@@ -437,11 +447,11 @@ def get_password_hash() -> str | None:
         if _AUTH_HASH_COMPUTED:
             return _AUTH_HASH_CACHE
 
-        env_pw = os.getenv('HERMES_WEBUI_PASSWORD', '').strip()
-        if env_pw:
-            result = _hash_password(env_pw)
+        if os.getenv("AMELIA_DESKTOP", "").strip() == "1":
+            password = _desktop_local_password()
         else:
-            result = load_settings().get('password_hash') or None
+            password = os.getenv('HERMES_WEBUI_PASSWORD', '').strip()
+        result = _hash_password(password) if password else load_settings().get('password_hash') or None
 
         _AUTH_HASH_CACHE = result
         _AUTH_HASH_COMPUTED = True
