@@ -181,6 +181,36 @@ def detect() -> list[dict]:
     return found
 
 
+def verified_desktop_model(provider: str, base_url: str, model: str) -> bool:
+    """Check the exact runtime and model before dispatching desktop work."""
+    from api.amelia_bots import _probe_openai_compat
+    from api.amelia_escalation import is_local_turn
+
+    if not is_local_turn(provider, base_url, model):
+        return False
+    base = base_url.rstrip("/").removesuffix("/v1")
+    return model in (_probe_openai_compat(base) or [])
+
+
+def desktop_models_reply() -> dict:
+    """Only advertise models that answered on this computer."""
+    from api.config import get_effective_default_model
+
+    start_watcher_safely()
+    return {
+        "default_model": get_effective_default_model(),
+        "groups": [
+            {
+                "provider": runtime["name"],
+                "provider_id": runtime["provider"],
+                "free": True,
+                "models": [{"id": name, "label": name} for name in runtime["models"]],
+            }
+            for runtime in detect()
+        ],
+    }
+
+
 def best_pick(found: list[dict]) -> tuple[dict, str] | None:
     """The runtime and model a fresh install should build with: one already
     loaded if any runtime has one, else the first runtime's best model."""

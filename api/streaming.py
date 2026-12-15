@@ -3289,10 +3289,25 @@ def _desktop_attachment_image_mime(attachment, path):
     return guessed if guessed.startswith("image/") else ""
 
 
+def _desktop_image_complete(raw: bytes, mime: str) -> bool:
+    """Reject incomplete image containers before passing their bytes through."""
+    if not any(magic and raw.startswith(magic) and mime in types
+               for magic, types in _IMAGE_MAGIC.items()):
+        return False
+    if mime == "image/png":
+        return len(raw) >= 45 and raw[12:16] == b"IHDR" and raw.endswith(b"\0\0\0\0IEND\xaeB`\x82")
+    if mime == "image/jpeg":
+        return len(raw) > 4 and raw.endswith(b"\xff\xd9")
+    if mime == "image/gif":
+        return len(raw) > 13 and raw.endswith(b";")
+    if mime == "image/webp":
+        return len(raw) >= 20 and raw[8:12] == b"WEBP" and int.from_bytes(raw[4:8], "little") + 8 == len(raw)
+    return len(raw) >= 26 and int.from_bytes(raw[2:6], "little") == len(raw)
+
+
 def _desktop_attachment_text(attachments, session_id, workspace=None):
     """Read only files from this conversation's inbox, with bounded input."""
     import subprocess
-    import sys
     from api.desktop_document_readers import DOC_SUFFIXES
     from api.upload import _attachment_root, _session_attachment_dir
     from api.workspace import open_anchored_fd
@@ -3407,10 +3422,7 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
                     raise ValueError("attachment unavailable")
                 with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
                     raw = source.read(_NATIVE_IMAGE_MAX_BYTES + 1)
-                if len(raw) > _NATIVE_IMAGE_MAX_BYTES or not any(
-                    magic and raw.startswith(magic) and mime in mimes
-                    for magic, mimes in _IMAGE_MAGIC.items()
-                ):
+                if len(raw) > _NATIVE_IMAGE_MAX_BYTES or not _desktop_image_complete(raw, mime):
                     raise ValueError("invalid image")
                 data = base64.b64encode(raw).decode("ascii")
             except (OSError, ValueError, RuntimeError):
@@ -10244,8 +10256,8 @@ def _run_agent_streaming(
 
             _desktop_local_only = os.environ.get("AMELIA_DESKTOP") == "1"
             if _desktop_local_only:
-                from api.amelia_escalation import is_local_turn
-                if not is_local_turn(resolved_provider, resolved_base_url, resolved_model):
+                from api.local_runtimes import verified_desktop_model
+                if not verified_desktop_model(resolved_provider, resolved_base_url, resolved_model):
                     raise ValueError("Choose a model on this computer and try again.")
 
             _fallback_chain = []

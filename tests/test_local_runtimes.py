@@ -334,3 +334,49 @@ def test_desktop_optional_model_requires_explicit_choice(monkeypatch):
     assert select_model([optional], loaded={optional}) is None
     assert select_model([optional, "qwen3:8b"], loaded={optional}) == "qwen3:8b"
     assert select_model([optional], override=optional) == optional
+
+
+def test_desktop_discovery_never_probes_remote_provider(monkeypatch):
+    from api import amelia_bots as bots
+
+    remote = "https://models.example.invalid"
+    monkeypatch.setattr(bots, "_local_candidates", lambda: [("ollama", "http://127.0.0.1:11434")])
+    monkeypatch.setattr(bots, "_configured_base_url", lambda _: remote)
+    probes = []
+    monkeypatch.setattr(bots, "_probe_openai_compat", lambda base: probes.append(base) or ["demo:8b"])
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    assert bots.discover_local_models() == []
+    assert probes == []
+
+    monkeypatch.delenv("AMELIA_DESKTOP")
+    assert bots.discover_local_models()[0]["models"] == ["demo:8b"]
+    assert probes == [remote]
+
+
+def test_desktop_models_reply_marks_discovered_groups_free(monkeypatch):
+    from api import config
+
+    monkeypatch.setattr(config, "get_effective_default_model", lambda: "demo:8b")
+    monkeypatch.setattr(lr, "start_watcher_safely", lambda: None)
+    monkeypatch.setattr(lr, "detect", lambda: [
+        {"name": "Ollama", "provider": "ollama", "models": ["demo:8b"]},
+    ])
+    assert lr.desktop_models_reply() == {
+        "default_model": "demo:8b",
+        "groups": [{
+            "provider": "Ollama", "provider_id": "ollama", "free": True,
+            "models": [{"id": "demo:8b", "label": "demo:8b"}],
+        }],
+    }
+
+
+def test_desktop_execution_requires_live_model_inventory(monkeypatch):
+    probes = []
+    monkeypatch.setattr(bots, "_probe_openai_compat", lambda base: probes.append(base) or ["installed:8b"])
+
+    assert not lr.verified_desktop_model("ollama", "https://models.example.invalid", "installed:8b")
+    assert probes == []
+    assert not lr.verified_desktop_model("ollama", "http://127.0.0.1:11434/v1", "stale:8b")
+    assert lr.verified_desktop_model("ollama", "http://127.0.0.1:11434/v1", "installed:8b")
+    assert probes == ["http://127.0.0.1:11434"] * 2

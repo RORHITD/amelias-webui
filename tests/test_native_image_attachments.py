@@ -613,3 +613,38 @@ def test_desktop_json_upload_supplies_text_and_images_to_its_conversation(tmp_pa
     parts = _build_native_multimodal_message("", "Read these", attachments, str(workspace), session_id="conversation-a")
     assert parts[1]["image_url"]["url"] == f"data:image/png;base64,{base64.b64encode(png).decode()}"
     assert _build_native_multimodal_message("", "Read these", attachments, str(workspace), session_id="conversation-b") == "Read these"
+
+
+def test_desktop_json_upload_requires_local_session_before_writing(tmp_path, monkeypatch):
+    import io
+    import json
+    from types import SimpleNamespace
+    from api import upload
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setattr(upload, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(upload, "j", lambda _handler, payload, status=200: (status, payload))
+    body = json.dumps({"name": "test.txt", "data": "dGVzdA==", "session": "console-id"}).encode()
+
+    status, payload = upload._handle_upload_json(SimpleNamespace(rfile=io.BytesIO(body)), len(body))
+    assert status == 400
+    assert "Reopen this conversation" in payload["error"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_desktop_pdf_fallback_reads_hex_text_operands():
+    from api.desktop_document_readers import _pdf_text_from_streams
+
+    raw = b"%PDF-1.4\nstream\nBT <53616d706c65> Tj [<4d> 10 (ore)] TJ ET\nendstream"
+    assert _pdf_text_from_streams(raw) == "Sample\nMore"
+
+
+def test_desktop_worker_rejects_truncated_png(tmp_path, monkeypatch):
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    image = tmp_path / "truncated.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\n")
+    with pytest.raises(ValueError, match="can't read truncated.png"):
+        _build_native_multimodal_message(
+            "", "Read this", [{"path": str(image), "mime": "image/png"}],
+            str(tmp_path), session_id="conversation-a",
+        )

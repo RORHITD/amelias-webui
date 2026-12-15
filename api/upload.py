@@ -278,6 +278,8 @@ def _handle_upload_json(handler, content_length: int):
     if safe.startswith('.'):
         safe = '_' + safe                       # never a dotfile, never ".."
     session_id = body.get('session_id')
+    if session_id is None and os.environ.get('AMELIA_DESKTOP') == '1':
+        return j(handler, {'error': 'Reopen this conversation in the latest app and attach the file again.'}, status=400)
     if session_id is not None:
         if not isinstance(session_id, str) or not session_id:
             return j(handler, {'error': 'Open a conversation and attach the file again.'}, status=400)

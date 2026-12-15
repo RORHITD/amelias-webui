@@ -13454,6 +13454,10 @@ def handle_get(handler, parsed) -> bool:
         return j(handler, device_check(device, app_id, platform))
 
     if parsed.path == "/api/models":
+        if os.environ.get("AMELIA_DESKTOP") == "1":
+            from api.local_runtimes import desktop_models_reply
+
+            return j(handler, desktop_models_reply())
         # Profile-scoping for non-default profiles (#3957) is handled INSIDE
         # get_available_models() — it binds the active profile's env + TLS on
         # the detached rebuild worker (and the legacy synchronous rebuild),

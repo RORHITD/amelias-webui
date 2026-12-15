@@ -213,12 +213,19 @@ def _pdf_text_from_streams(raw: bytes) -> str:
             raise OverflowError()
         if b"Tj" not in chunk and b"TJ" not in chunk:
             continue
-        for t in re.finditer(rb"\((?:\\.|[^\\()])*\)\s*(?:Tj|TJ)|\[(?:[^\[\]]*)\]\s*TJ", chunk):
-            piece = t.group(0)
-            words = [w.group(0) for w in re.finditer(rb"\((?:\\.|[^\\()])*\)", piece)]
-            line = b"".join(w[1:-1] for w in words)          # drop the ( )
-            line = (line.replace(b"\\(", b"(").replace(b"\\)", b")")
-                        .replace(b"\\\\", b"\\"))
+        token = rb"\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]*>"
+        for t in re.finditer(rb"(?:" + token + rb")\s*Tj|\[[^\[\]]*\]\s*TJ", chunk):
+            words = []
+            for word in re.findall(token, t.group(0)):
+                content = word[1:-1]
+                if word.startswith(b"<"):
+                    digits = b"".join(content.split())
+                    digits += b"0" if len(digits) % 2 else b""
+                    words.append(bytes.fromhex(digits.decode("ascii")))
+                else:
+                    words.append(content.replace(b"\\(", b"(").replace(b"\\)", b")")
+                                 .replace(b"\\\\", b"\\"))
+            line = b"".join(words)
             txt = line.decode("utf-8", errors="replace").strip()
             if txt:
                 out.append(txt)

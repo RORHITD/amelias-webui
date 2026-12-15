@@ -46,9 +46,6 @@ def test_fallback_list_iteration_builds_chain_before_legacy_fallback():
     assert "isinstance(_raw, dict)" in block or "isinstance(_raw,dict)" in block, (
         "Must keep legacy single-dict path explicitly"
     )
-    assert "for _fallback_key in ('fallback_providers', 'fallback_model')" in block, (
-        "WebUI must merge fallback_providers first, then append legacy fallback_model"
-    )
     assert "_fallback_resolved = _fallback_chain or None" in block, (
         "WebUI must pass the full fallback chain to AIAgent, not only the first entry"
     )
@@ -94,3 +91,29 @@ def test_fallback_chain_deduplicates_routes():
     assert "_fallback_seen = set()" in block
     assert "_identity in _fallback_seen" in block
     assert "_fallback_seen.add(_identity)" in block
+
+def test_fallback_chain_order_and_desktop_suppression(monkeypatch):
+    from api import local_runtimes
+
+    monkeypatch.setattr(local_runtimes, "verified_desktop_model", lambda *_: True)
+    from textwrap import dedent
+    from types import SimpleNamespace
+
+    block = _extract_fallback_block()
+    code = dedent("            " + block)
+    first = {"provider": "one", "model": "first"}
+    second = {"provider": "two", "model": "second"}
+    for desktop in (False, True):
+        namespace = {
+            "os": SimpleNamespace(environ={"AMELIA_DESKTOP": "1"} if desktop else {}),
+            "resolved_provider": "ollama",
+            "resolved_base_url": "http://127.0.0.1:11434",
+            "resolved_model": "local-model",
+            "_cfg": {"fallback_providers": [first, first, second], "fallback_model": first},
+        }
+        exec(code, namespace)
+        chain = namespace["_fallback_resolved"]
+        if desktop:
+            assert chain is None
+        else:
+            assert [entry["model"] for entry in chain] == ["first", "second"]
