@@ -24,7 +24,9 @@ def project_workspace(slug, create, scope=None):
     if create:
         try:
             root.mkdir(parents=True, exist_ok=True)
-            target.mkdir(exist_ok=True)
+            target.mkdir()
+        except FileExistsError:
+            raise ValueError("A project with this name already exists. Open it or choose a different name.") from None
         except OSError:
             raise ValueError("Could not create the project folder. Check the computer's available space and try again.") from None
     if not target.is_dir() or target.resolve() != target:

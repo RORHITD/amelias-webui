@@ -172,7 +172,7 @@ def terminal_stop(result, *, loop_interrupt=False):
     if not isinstance(result, dict):
         return False
     statuses = {str(result.get(key) or "").strip().lower() for key in ("status", "state")}
-    if result.get("cancelled") or statuses.intersection({"cancelled", "canceled"}):
+    if result.get("cancelled") or result.get("canceled") or statuses.intersection({"cancelled", "canceled"}):
         return True
     return not loop_interrupt and (bool(result.get("interrupted")) or "interrupted" in statuses)
 

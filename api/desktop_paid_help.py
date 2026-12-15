@@ -78,10 +78,7 @@ def request_paid_help(headers, body):
     origin = _api_origin()
     if not origin:
         return None
-    consented = body.get("turn_model")
-    if not isinstance(consented, str) or len(consented) > 120:
-        consented = None
-    return PaidHelp(policy, machine_token, origin, consented, body.get("turn_budget_cents"))
+    return PaidHelp(policy, machine_token, origin, body.get("turn_budget_cents"))
 
 
 def _openai_stream(answer):
@@ -106,17 +103,18 @@ def _openai_stream(answer):
 
 
 class PaidHelp:
-    def __init__(self, policy, machine_token, origin, consented=None, approved_budget=None):
+    def __init__(self, policy, machine_token, origin, approved_budget=None):
         self.policy = policy
         self._token = machine_token
         self._origin = origin
-        self._consented = consented
         self._approved_budget = approved_budget
         self._opener = build_opener(ProxyHandler({}), _NoRedirect())
         self.billed_cents = 0.0
         self.billed_by_model = {}
         self.notes = []
         self.receipt_incomplete = False
+        self._charge_lock = threading.Lock()
+        self._request_active = False
         self.denied = False
         self.rung = None
         self._slug = None
@@ -146,7 +144,8 @@ class PaidHelp:
 
     def choose(self, local_model, task, reason, cancelled):
         """The accounts API decides the first rung and authorizes each climb."""
-        if cancelled.is_set() or self.denied or (self.rung and not next_rung(self.policy, self.rung)):
+        if (cancelled.is_set() or self.denied or self.receipt()["paid_help_receipt_pending"]
+                or (self.rung and not next_rung(self.policy, self.rung))):
             return None
         if self._approved_budget is not None:
             self.notes.append("Amelia couldn’t verify your approved limit. No paid help was started.")
@@ -154,7 +153,7 @@ class PaidHelp:
         status, answer = self._post("/v1/machines/next-model", {
             "token": self._token, "model": self._slug or ("local:" + local_model),
             "outcome": _OUTCOMES.get(reason, "error"), "task": task[:4000],
-            "startedLocal": True, "consented": self._consented,
+            "startedLocal": True,
         }, 12)
         if cancelled.is_set():
             return None
@@ -172,13 +171,14 @@ class PaidHelp:
         return climb_message(previous, allowed[rung]) if previous else takeover_message(allowed[rung], reason)
 
     def receipt(self):
-        return {
-            "escalation_notes": list(self.notes),
-            "paid_help_model": ", ".join(self.billed_by_model) or None,
-            "paid_help_by_model": dict(self.billed_by_model),
-            "paid_help_cents": self.billed_cents,
-            "paid_help_receipt_pending": self.receipt_incomplete,
-        }
+        with self._charge_lock:
+            return {
+                "escalation_notes": list(self.notes),
+                "paid_help_model": ", ".join(self.billed_by_model) or None,
+                "paid_help_by_model": dict(self.billed_by_model),
+                "paid_help_cents": self.billed_cents,
+                "paid_help_receipt_pending": self.receipt_incomplete or self._request_active,
+            }
 
     @contextmanager
     def engine_route(self, cancelled, session_id, project_id, note, announce):
@@ -186,7 +186,6 @@ class PaidHelp:
         relay = self
         route_key, secret = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
         rung = self.rung
-        charge_lock = threading.Lock()
         closed = threading.Event()
 
         class Handler(BaseHTTPRequestHandler):
@@ -215,14 +214,27 @@ class PaidHelp:
                 if not isinstance(body, dict) or body.get("model") != rung:
                     self.send_error(400)
                     return
-                with charge_lock:
-                    if closed.is_set() or cancelled.is_set() or relay.denied or relay.rung != rung:
-                        self.send_error(409)
-                        return
-                    stream = body.pop("stream", False) is True
-                    body.update(session=session_id, project=project_id)
+                with relay._charge_lock:
+                    rejected = (closed.is_set() or cancelled.is_set() or relay.denied
+                                or relay.rung != rung or relay._request_active
+                                or relay.receipt_incomplete)
+                    if not rejected:
+                        relay._request_active = True
+                if rejected:
+                    self.send_error(409)
+                    return
+                stream = body.pop("stream", False) is True
+                body.update(session=session_id, project=project_id)
+                try:
                     status, answer = relay._post("/v1/machines/model", body, 185)
-                    content_type = "application/json"
+                except Exception:
+                    with relay._charge_lock:
+                        relay.receipt_incomplete = True
+                        relay._request_active = False
+                    raise
+                announce_note = False
+                with relay._charge_lock:
+                    relay._request_active = False
                     if status == 200:
                         receipt = answer.get("_amelia")
                         amount = receipt.get("billedCents") if isinstance(receipt, dict) else None
@@ -235,28 +247,31 @@ class PaidHelp:
                             relay.receipt_incomplete = True
                         if note not in relay.notes:
                             relay.notes.append(note)
-                            announce(note)
-                        if stream:
-                            data = _openai_stream(answer)
-                            content_type = "text/event-stream"
-                        else:
-                            data = json.dumps(answer).encode()
+                            announce_note = True
                     else:
-                        # An uncertain response may already have been billed.
                         relay.denied = True
                         relay.receipt_incomplete |= status >= 500
                         denial = answer.get("error")
                         if isinstance(denial, str) and denial:
                             relay.notes.append(denial[:500])
-                        data = json.dumps({"error": {"message": "Paid help could not continue."}}).encode()
-                    self.send_response(status)
-                    self.send_header("Content-Type", content_type)
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    try:
-                        self.wfile.write(data)
-                    except OSError:
-                        pass
+                if announce_note and not closed.is_set() and not cancelled.is_set():
+                    announce(note)
+                content_type = "application/json"
+                if status == 200 and stream:
+                    data = _openai_stream(answer)
+                    content_type = "text/event-stream"
+                elif status == 200:
+                    data = json.dumps(answer).encode()
+                else:
+                    data = json.dumps({"error": {"message": "Paid help could not continue."}}).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except OSError:
+                    pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
@@ -269,7 +284,8 @@ class PaidHelp:
             try:
                 yield route
             finally:
-                closed.set()
+                with self._charge_lock:
+                    closed.set()
                 server.shutdown()
                 thread.join()
         finally:

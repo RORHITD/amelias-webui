@@ -24677,6 +24677,10 @@ def _handle_chat_start(handler, body, diag=None):
                 return bad(handler, str(e), 503)
         diag.stage("resolve_model_provider") if diag else None
         desktop_turn = os.environ.get("AMELIA_DESKTOP") == "1"
+        paid_help = None
+        if desktop_turn and not gateway_chat_enabled and moa_config is None:
+            from api.desktop_paid_help import request_paid_help
+            paid_help = request_paid_help(getattr(handler, "headers", None), body)
         if desktop_turn:
             from api.local_runtimes import best_pick, detect, resolve_desktop_route
 
@@ -24691,8 +24695,11 @@ def _handle_chat_start(handler, body, diag=None):
                     runtime, name = default
                     selected = resolve_desktop_route(name, runtime["provider"], found=found)
             if selected is None:
-                return bad(handler, "Choose a model installed on this computer and try again.")
-            model, model_provider, _base = selected
+                if not (paid_help and getattr(s, "project_id", None) and requested_model):
+                    return bad(handler, "Choose a model installed on this computer and try again.")
+                model, model_provider = requested_model, hint
+            else:
+                model, model_provider, _base = selected
             normalized_model = True
         else:
             model, model_provider, normalized_model = _resolve_compatible_session_model_state(
@@ -24776,11 +24783,8 @@ def _handle_chat_start(handler, body, diag=None):
         }
         if not gateway_chat_enabled and moa_config is not None:
             start_run_kwargs["moa_config"] = moa_config
-        if os.environ.get("AMELIA_DESKTOP") == "1" and not gateway_chat_enabled and moa_config is None:
-            from api.desktop_paid_help import request_paid_help
-            paid_help = request_paid_help(getattr(handler, "headers", None), body)
-            if paid_help is not None:
-                start_run_kwargs["desktop_help"] = paid_help
+        if paid_help is not None:
+            start_run_kwargs["desktop_help"] = paid_help
         recovery_cleared_for_start = None
         def _restore_cleared_recovery():
             if recovery_cleared_for_start is None:

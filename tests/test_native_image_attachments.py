@@ -582,20 +582,30 @@ class TestAttachmentRootIntegration:
         assert result[1]["type"] == "image_url"
 
 
-def test_desktop_json_upload_supplies_text_and_images_to_its_conversation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("desktop", ["0", "1"])
+def test_desktop_json_upload_supplies_text_and_images_to_its_conversation(tmp_path, monkeypatch, desktop):
     import io
     import json
     from types import SimpleNamespace
     from api import upload
     from api.streaming import _desktop_attachment_text
 
+    monkeypatch.setenv("AMELIA_DESKTOP", desktop)
     monkeypatch.setenv("HERMES_WEBUI_ATTACHMENT_DIR", str(tmp_path / "inbox"))
     monkeypatch.setattr(upload, "get_session", lambda sid: SimpleNamespace(session_id=sid))
     monkeypatch.setattr(upload, "_reject_invisible_session", lambda *_: False)
     monkeypatch.setattr(upload, "j", lambda _handler, payload, **_kwargs: payload)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    png = _make_png(tmp_path / "source.png").read_bytes()
+    from zlib import compress, crc32
+
+    def chunk(kind, payload):
+        return len(payload).to_bytes(4, "big") + kind + payload + crc32(kind + payload).to_bytes(4, "big")
+
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", b"\x00\x00\x00\x01" * 2 + b"\x08\x02\x00\x00\x00")
+           + chunk(b"IDAT", compress(b"\x00\x00\x00\xff"))
+           + chunk(b"IEND", b""))
 
     def attach(name, content, mime, kind):
         body = json.dumps({
@@ -612,7 +622,11 @@ def test_desktop_json_upload_supplies_text_and_images_to_its_conversation(tmp_pa
     assert _desktop_attachment_text(attachments, "conversation-b") == ""
     parts = _build_native_multimodal_message("", "Read these", attachments, str(workspace), session_id="conversation-a")
     assert parts[1]["image_url"]["url"] == f"data:image/png;base64,{base64.b64encode(png).decode()}"
-    assert _build_native_multimodal_message("", "Read these", attachments, str(workspace), session_id="conversation-b") == "Read these"
+    if desktop == "1":
+        with pytest.raises(ValueError, match="can't read image.png"):
+            _build_native_multimodal_message("", "Read these", attachments, str(workspace), session_id="conversation-b")
+    else:
+        assert _build_native_multimodal_message("", "Read these", attachments, str(workspace), session_id="conversation-b") == "Read these"
 
 
 def test_desktop_json_upload_requires_local_session_before_writing(tmp_path, monkeypatch):

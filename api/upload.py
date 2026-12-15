@@ -208,15 +208,13 @@ def handle_upload(handler):
     try:
         content_type = handler.headers.get('Content-Type', '')
         content_length = int(handler.headers.get('Content-Length', 0) or 0)
-        if content_length > MAX_UPLOAD_BYTES:
+        desktop = os.environ.get("AMELIA_DESKTOP") == "1"
+        is_json = content_type.split(';')[0].strip().lower() == 'application/json'
+        # A desktop JSON upload can hold 4 MB of decoded data plus encoding overhead.
+        request_limit = max(MAX_UPLOAD_BYTES, 5_400_000) if desktop and is_json else MAX_UPLOAD_BYTES
+        if content_length > request_limit:
             return j(handler, {'error': f'File too large (max {MAX_UPLOAD_BYTES//1024//1024}MB)'}, status=413)
-        # The phone app's contract: JSON {name, data(base64), mime, kind},
-        # answered with {path, kind, bytes, url?}. The browser sends multipart
-        # with a session_id; the app has no session yet when it attaches a
-        # file, so its uploads land in a flat directory of basenames instead
-        # of a session's attachment dir. Dispatch on Content-Type -- the two
-        # callers cannot be confused with each other.
-        if content_type.split(';')[0].strip().lower() == 'application/json':
+        if is_json:
             return _handle_upload_json(handler, content_length)
         fields, files = parse_multipart(handler.rfile, content_type, content_length)
         session_id = fields.get('session_id', '')
@@ -231,6 +229,8 @@ def handle_upload(handler):
             return j(handler, {'error': 'Session not found'}, status=404)
         if _reject_invisible_session(handler, s):
             return True
+        if desktop and len(file_bytes) > 4_000_000:
+            return j(handler, {'error': 'Files must be 4 MB or smaller. Attach a smaller copy.'}, status=413)
         safe_name = _sanitize_upload_name(filename)
         dest = _upload_destination(session_id, safe_name)
         dest.write_bytes(file_bytes)
@@ -266,8 +266,10 @@ def _handle_upload_json(handler, content_length: int):
         raw = _b64.b64decode(data, validate=True)
     except Exception:
         return j(handler, {'error': 'data must be base64'}, status=400)
-    if len(raw) > MAX_UPLOAD_BYTES:
-        return j(handler, {'error': f'File too large (max {MAX_UPLOAD_BYTES//1024//1024}MB)'}, status=413)
+    decoded_limit = 4_000_000 if os.environ.get("AMELIA_DESKTOP") == "1" else MAX_UPLOAD_BYTES
+    if len(raw) > decoded_limit:
+        limit_label = 4 if os.environ.get('AMELIA_DESKTOP') == '1' else MAX_UPLOAD_BYTES // 1024 // 1024
+        return j(handler, {'error': f'File too large (max {limit_label}MB)'}, status=413)
     # Taking the basename means there is no path to traverse in the first
     # place -- a sanitiser that resolves the path first would happily accept
     # "sub/../../etc/x" through the right symlink.

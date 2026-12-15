@@ -168,6 +168,42 @@ def test_ladder_advances_one_rung_and_stops_at_trial_cap(monkeypatch):
         assert [row[2]["model"] for row in requests] == ["local:coding:7b", "gpt-6-luna"]
 
 
+def test_inflight_paid_request_is_pending_after_route_closes(monkeypatch):
+    with accounts_stub([(200, {"to": "gpt-6-luna", "rung": "fast"})]) as (origin, requests):
+        helper = make_help(monkeypatch, origin)
+        cancelled, started, release = Event(), Event(), Event()
+        post = helper._post
+
+        def delayed(endpoint, body, timeout):
+            if endpoint == "/v1/machines/model":
+                started.set()
+                assert release.wait(5)
+            return post(endpoint, body, timeout)
+
+        monkeypatch.setattr(helper, "_post", delayed)
+        note = helper.choose("coding:7b", "Build it", "empty", cancelled)
+        with helper.engine_route(cancelled, "session", "project", note, lambda _: None) as route:
+            def call():
+                request = Request(route["base_url"] + "/chat/completions",
+                                  data=b'{"model":"fast"}',
+                                  headers={"Authorization": "Bearer " + route["api_key"]})
+                with urlopen(request, timeout=5) as response:
+                    response.read()
+
+            worker = Thread(target=call)
+            worker.start()
+            assert started.wait(5)
+        try:
+            assert helper.receipt()["paid_help_receipt_pending"] is True
+            assert helper.choose("coding:7b", "Build it", "timeout", cancelled) is None
+        finally:
+            release.set()
+            worker.join(5)
+        assert helper.receipt()["paid_help_cents"] == 1.25
+        assert helper.receipt()["paid_help_receipt_pending"] is False
+        assert len(requests) == 2
+
+
 def test_workspace_history_and_route_are_scoped(tmp_path, monkeypatch):
     from api import desktop_session, local_runtimes
 
@@ -175,6 +211,8 @@ def test_workspace_history_and_route_are_scoped(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="isn't saved"):
         desktop_session.project_workspace("missing-project", False)
     assert desktop_session.project_workspace("blue-site", True) == str(tmp_path / "Amelia Projects" / "blue-site")
+    with pytest.raises(ValueError, match="already exists"):
+        desktop_session.project_workspace("blue-site", True)
     scope = "01234567-89ab-4cde-8fab-0123456789ab"
     assert desktop_session.project_workspace("blue-site", True, scope) == str(
         tmp_path / "Amelia Projects" / "Companies" / scope / "blue-site"
@@ -219,16 +257,19 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
     assert not _desktop_image_complete(b"\xff\xd8\xff\xe0\xff\xd9", "image/jpeg")
 
 
-def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch):
+@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build"])
+def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
     from api.config import SESSION_AGENT_CACHE
 
+    repeat_ids_on_fast = attempt == "repeated_ids"
+    runtime_lost = attempt == "runtime_lost"
     monkeypatch.setenv("AMELIA_DESKTOP", "1")
     monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
     monkeypatch.setattr(models, "SESSION_INDEX_FILE", tmp_path / "_index.json")
     monkeypatch.setattr(streaming, "SESSION_DIR", tmp_path)
-    monkeypatch.setattr(local_runtimes, "detect", lambda: [{
+    monkeypatch.setattr(local_runtimes, "detect", lambda: [] if runtime_lost else [{
         "provider": "ollama", "base_url": "http://127.0.0.1:11434/v1", "models": ["coding:7b"],
     }])
     monkeypatch.setattr(local_runtimes, "verified_desktop_model", lambda *_: True)
@@ -237,6 +278,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     monkeypatch.setattr("api.config.get_config_for_profile_home", lambda *_: {})
     session = models.Session(session_id="desktop-round5", model="coding:7b",
                              model_provider="custom:ollama", workspace=str(tmp_path))
+    session.project_id = "test-project"
     stream_id = "desktop-round5-stream"
     prompt = "Build a small website with a blue heading"
     session.active_stream_id = stream_id
@@ -249,11 +291,12 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     used = []
 
     class StubAgent:
-        def __init__(self, tool_start_callback=None, **kwargs):
+        def __init__(self, tool_start_callback=None, tool_complete_callback=None, **kwargs):
             self.kwargs = kwargs
             self.model = kwargs["model"]
             self.session_id = kwargs["session_id"]
             self.tool_start_callback = tool_start_callback
+            self.tool_complete_callback = tool_complete_callback
             self.context_compressor = None
             self._last_error = None
 
@@ -261,15 +304,26 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             used.append(self.model)
             messages = [{"role": "user", "content": prompt, "timestamp": 123.0}]
             if self.model == "coding:7b":
+                if attempt == "refused_build":
+                    return {"messages": messages, "completed": True, "final_response": "I can't build that."}
+                self.tool_start_callback("first-read", "read_file", {"path": "brief.txt"})
+                self.tool_complete_callback("first-read", "read_file", {"path": "brief.txt"}, "UNIQUE_RESULT")
                 for n in range(3):
                     self.tool_start_callback(f"tool-{n}", "read_file", {"path": "index.html"})
                 return {"messages": messages, "interrupted": True}
+            if attempt in ("loop", "repeated_ids"):
+                assert "UNIQUE_RESULT" in kwargs["user_message"]
+                assert kwargs["persist_user_message"] == prompt
             raw = json.dumps({"model": self.model, "messages": messages}).encode()
             with urlopen(Request(
                 self.kwargs["base_url"] + "/chat/completions", data=raw,
                 headers={"Authorization": "Bearer " + self.kwargs["api_key"]},
             ), timeout=2) as response:
                 answer = json.load(response)["choices"][0]["message"]
+            if self.model == "fast" and repeat_ids_on_fast:
+                for n in range(3):
+                    self.tool_start_callback(f"tool-{n}", "read_file", {"path": "index.html"})
+                return {"messages": messages, "interrupted": True}
             messages.append(answer)
             return {"messages": messages, "completed": True, "final_response": answer["content"]}
 
@@ -277,7 +331,10 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             pass
 
     monkeypatch.setattr(streaming, "_get_ai_agent", lambda: StubAgent)
-    with accounts_stub([(200, {"to": "gpt-6-luna", "rung": "fast"})]) as (origin, calls):
+    decisions = [(200, {"to": "gpt-6-luna", "rung": "fast"})]
+    if repeat_ids_on_fast:
+        decisions.append((200, {"to": "gpt-6.2-sol", "rung": "builder"}))
+    with accounts_stub(decisions) as (origin, calls):
         try:
             streaming._run_agent_streaming(
                 session.session_id, prompt, session.model, session.workspace, stream_id,
@@ -285,15 +342,16 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             )
         finally:
             SESSION_AGENT_CACHE.pop(session.session_id, None)
-    assert used == ["coding:7b", "fast"]
-    assert calls[0][2]["outcome"] == "tool_error"
+    assert used == ([] if runtime_lost else ["coding:7b"]) + ["fast"] + (["builder"] if repeat_ids_on_fast else [])
+    expected = {"runtime_lost": "unreachable", "refused_build": "refused"}
+    assert calls[0][2]["outcome"] == expected.get(attempt, "tool_error")
     persisted = json.loads((tmp_path / f"{session.session_id}.json").read_text())
     assert persisted["model"] == "coding:7b"
     assert persisted["model_provider"] == "custom:ollama"
-    assert persisted["estimated_cost"] == pytest.approx(0.0125)
+    assert persisted["estimated_cost"] == pytest.approx(0.025 if repeat_ids_on_fast else 0.0125)
     assert [m["content"] for m in persisted["messages"] if m["role"] == "user"] == [prompt]
     assert persisted["messages"][-1]["_desktopRunId"] == stream_id
-    assert persisted["messages"][-1]["paid_help_model"] == "Fast"
+    assert persisted["messages"][-1]["paid_help_model"] == ("Fast, Builder" if repeat_ids_on_fast else "Fast")
     assert "taking over" in persisted["messages"][-1]["escalation_notes"][0]
 
 
@@ -302,6 +360,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     {"state": "interrupted"},
     {"status": "partial", "state": "cancelled"},
     {"cancelled": True},
+    {"canceled": True},
     {"interrupted": True},
 ])
 def test_terminal_cancel_never_requests_paid_help(monkeypatch, result):
@@ -332,6 +391,14 @@ def test_desktop_discovery_normalizes_configured_api_suffix(monkeypatch):
         {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234", "models": ["local-model"]},
     ]
     assert calls == ["http://127.0.0.1:1234"]
+
+
+def test_model_slug_alone_does_not_consent_to_paid_help(monkeypatch):
+    with accounts_stub([(200, {"to": "", "ask": "Go ahead?"})]) as (origin, requests):
+        helper = make_help(monkeypatch, origin, body={"turn_model": "gpt-6-luna"})
+        assert helper.choose("coding:7b", "Build it", "empty", Event()) is None
+        assert "consented" not in requests[0][2]
+        assert helper.receipt()["paid_help_cents"] == 0
 
 
 def test_unenforceable_approved_budget_keeps_work_local(monkeypatch):
