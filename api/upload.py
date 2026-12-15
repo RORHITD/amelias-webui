@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from api.config import MAX_UPLOAD_BYTES, STATE_DIR
+from api.desktop_document_readers import DESKTOP_ATTACHMENT_MAX_BYTES
 from api.helpers import j
 from api.models import get_session
 from api.profiles import _profiles_match, get_active_profile_name as _get_active_profile_name
@@ -210,9 +211,13 @@ def handle_upload(handler):
         content_length = int(handler.headers.get('Content-Length', 0) or 0)
         desktop = os.environ.get("AMELIA_DESKTOP") == "1"
         is_json = content_type.split(';')[0].strip().lower() == 'application/json'
-        # A desktop JSON upload can hold 4 MB of decoded data plus encoding overhead.
-        request_limit = max(MAX_UPLOAD_BYTES, 5_400_000) if desktop and is_json else MAX_UPLOAD_BYTES
+        # Allow base64 expansion and the surrounding filename, MIME and session fields.
+        encoded_limit = 4 * ((DESKTOP_ATTACHMENT_MAX_BYTES + 2) // 3) + 64 * 1024
+        request_limit = encoded_limit if desktop and is_json else MAX_UPLOAD_BYTES
         if content_length > request_limit:
+            if desktop and is_json:
+                limit = DESKTOP_ATTACHMENT_MAX_BYTES // 1_000_000
+                return j(handler, {'error': f'Files must be {limit} MB or smaller. Attach a smaller copy.'}, status=413)
             return j(handler, {'error': f'File too large (max {MAX_UPLOAD_BYTES//1024//1024}MB)'}, status=413)
         if is_json:
             return _handle_upload_json(handler, content_length)
@@ -229,8 +234,9 @@ def handle_upload(handler):
             return j(handler, {'error': 'Session not found'}, status=404)
         if _reject_invisible_session(handler, s):
             return True
-        if desktop and len(file_bytes) > 4_000_000:
-            return j(handler, {'error': 'Files must be 4 MB or smaller. Attach a smaller copy.'}, status=413)
+        if desktop and len(file_bytes) > DESKTOP_ATTACHMENT_MAX_BYTES:
+            limit = DESKTOP_ATTACHMENT_MAX_BYTES // 1_000_000
+            return j(handler, {'error': f'Files must be {limit} MB or smaller. Attach a smaller copy.'}, status=413)
         safe_name = _sanitize_upload_name(filename)
         dest = _upload_destination(session_id, safe_name)
         dest.write_bytes(file_bytes)
@@ -266,9 +272,10 @@ def _handle_upload_json(handler, content_length: int):
         raw = _b64.b64decode(data, validate=True)
     except Exception:
         return j(handler, {'error': 'data must be base64'}, status=400)
-    decoded_limit = 4_000_000 if os.environ.get("AMELIA_DESKTOP") == "1" else MAX_UPLOAD_BYTES
+    decoded_limit = DESKTOP_ATTACHMENT_MAX_BYTES if os.environ.get("AMELIA_DESKTOP") == "1" else MAX_UPLOAD_BYTES
     if len(raw) > decoded_limit:
-        limit_label = 4 if os.environ.get('AMELIA_DESKTOP') == '1' else MAX_UPLOAD_BYTES // 1024 // 1024
+        limit_label = (DESKTOP_ATTACHMENT_MAX_BYTES // 1_000_000 if os.environ.get('AMELIA_DESKTOP') == '1'
+                       else MAX_UPLOAD_BYTES // 1024 // 1024)
         return j(handler, {'error': f'File too large (max {limit_label}MB)'}, status=413)
     # Taking the basename means there is no path to traverse in the first
     # place -- a sanitiser that resolves the path first would happily accept

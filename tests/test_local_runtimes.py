@@ -380,3 +380,22 @@ def test_desktop_execution_requires_live_model_inventory(monkeypatch):
     assert not lr.verified_desktop_model("ollama", "http://127.0.0.1:11434/v1", "stale:8b")
     assert lr.verified_desktop_model("ollama", "http://127.0.0.1:11434/v1", "installed:8b")
     assert probes == ["http://127.0.0.1:11434"] * 2
+
+
+def test_lm_studio_vision_requires_an_exact_installed_model(monkeypatch):
+    from io import BytesIO
+
+    from api import amelia_bots, local_runtimes
+
+    class Inventory:
+        def open(self, request, timeout):
+            assert request.full_url == "http://127.0.0.1:1234/api/v1/models"
+            assert request.get_method() == "GET"
+            return BytesIO(b'{"models":[{"key":"model/photo","type":"llm",'
+                           b'"capabilities":{"vision":true}}]}')
+
+    monkeypatch.delenv("AMELIA_VISION_MODELS", raising=False)
+    monkeypatch.setattr(amelia_bots, "_local_model_opener", Inventory())
+    provider, base = "custom:lmstudio", "http://127.0.0.1:1234/v1"
+    assert local_runtimes.desktop_vision_model(("model/photo", provider, base))
+    assert not local_runtimes.desktop_vision_model(("photo", provider, base))

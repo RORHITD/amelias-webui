@@ -27,6 +27,7 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+from api.desktop_document_readers import DESKTOP_ATTACHMENT_MAX_BYTES
 from api.config import (
     get_config,
     STREAMS, STREAMS_LOCK, CANCEL_FLAGS, AGENT_INSTANCES, STREAM_PARTIAL_TEXT,
@@ -2427,6 +2428,10 @@ def _finalize_cancelled_turn(
         _cleanup_ephemeral_cancelled_turn(session)
         return
     _persist_cancelled_turn(session, message=message)
+    if stream_id and os.environ.get("AMELIA_DESKTOP") == "1":
+        help_turn = _DESKTOP_PAID_HELP_RUNS.get(stream_id)
+        _apply_desktop_receipt(session, session.messages[-1], stream_id,
+                               help_turn.receipt() if help_turn else None)
     try:
         session.save()
     except Exception:
@@ -3352,7 +3357,7 @@ def _desktop_attachment_text(attachments, session_id, workspace=None):
         try:
             with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
                 raw = source.read(4_000_001)
-            if len(raw) > 4_000_000:
+            if len(raw) > DESKTOP_ATTACHMENT_MAX_BYTES:
                 raise ValueError("file is too large")
             suffix = path.suffix.lower()
             if suffix in DOC_SUFFIXES or suffix == ".zip":
@@ -3441,7 +3446,7 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
                     raise ValueError("attachment unavailable")
                 with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
                     raw = source.read(4_000_001)
-                if len(raw) > 4_000_000 or not _desktop_image_complete(raw, mime):
+                if len(raw) > DESKTOP_ATTACHMENT_MAX_BYTES or not _desktop_image_complete(raw, mime):
                     raise ValueError("invalid image")
                 data = base64.b64encode(raw).decode("ascii")
             except (OSError, ValueError, RuntimeError):
@@ -8802,6 +8807,34 @@ def _refresh_cached_agent_primary_runtime_snapshot(agent) -> None:
 
 
 DESKTOP_PAID_HELP_NOTICE: dict[str, str] = {}
+_DESKTOP_PAID_HELP_RUNS = {}
+
+
+def _apply_desktop_receipt(session, message, stream_id, receipt):
+    if message.get("_desktopRunId") != stream_id:
+        message["_desktopRunId"] = stream_id
+    if receipt is None:
+        return
+    previous = message.get("paid_help_cents", 0)
+    session.estimated_cost = (session.estimated_cost or 0) + (receipt["paid_help_cents"] - previous) / 100
+    message.update(receipt)
+
+
+def _settle_desktop_receipt(session_id, stream_id, help_turn):
+    help_turn._request_settled.wait()
+    try:
+        with _get_session_agent_lock(session_id):
+            session = get_session(session_id)
+            for message in reversed(session.messages):
+                if isinstance(message, dict) and message.get("_desktopRunId") == stream_id:
+                    receipt = help_turn.receipt()
+                    if any(message.get(key) != value for key, value in receipt.items()):
+                        _apply_desktop_receipt(session, message, stream_id, receipt)
+                        session.save()
+                    break
+    except Exception:
+        logger.exception("Could not save the final paid help receipt for run %s", stream_id)
+
 
 
 def _run_agent_streaming(
@@ -8828,7 +8861,10 @@ def _run_agent_streaming(
     _desktop_local_only = os.environ.get("AMELIA_DESKTOP") == "1"
     if not _desktop_local_only or ephemeral:
         desktop_help = None
-    q = STREAMS.get(stream_id)
+    with STREAMS_LOCK:
+        q = STREAMS.get(stream_id)
+        if q is not None and desktop_help is not None:
+            _DESKTOP_PAID_HELP_RUNS[stream_id] = desktop_help
     if q is None:
         # The stream was cancelled before the worker started; the route layer
         # already registered the stream owner, so release it here to avoid
@@ -9616,6 +9652,7 @@ def _run_agent_streaming(
             _tool_boundary_advanced = False
             _live_tool_calls = []  # tool progress fallback when final messages omit tool IDs
             _desktop_tool_results = {}
+            _desktop_command_failures = {}
 
             # Throttle: emit metering events at most every 100 ms so the per-message
             # TPS label feels live during fast token streams without flooding SSE.
@@ -10092,6 +10129,20 @@ def _run_agent_streaming(
                                 if desktop_help is not None:
                                     from api.desktop_paid_help import continued_tool_result
                                     _desktop_tool_results[tool_call_id] = continued_tool_result(function_result)
+                                    if name == "terminal":
+                                        try:
+                                            result = json.loads(function_result) if isinstance(function_result, str) else function_result
+                                            command = json.loads(args) if isinstance(args, str) else args
+                                            if isinstance(result, dict) and isinstance(command, dict):
+                                                exit_code = result.get("exit_code")
+                                                command_text = command.get("command")
+                                                if type(exit_code) is int and isinstance(command_text, str):
+                                                    if exit_code:
+                                                        _desktop_command_failures[command_text] = True
+                                                    else:
+                                                        _desktop_command_failures.pop(command_text, None)
+                                        except (ValueError, TypeError):
+                                            pass
                                     if len(_desktop_tool_results) > 10:
                                         del _desktop_tool_results[next(iter(_desktop_tool_results))]
                                 break
@@ -11014,33 +11065,36 @@ def _run_agent_streaming(
                             continued_message = [*continued_message, {"type": "text", "text": progress_text}]
                         else:
                             continued_message += progress_text
-                    return agent.run_conversation(**{
+                    return _check_build_result(agent.run_conversation(**{
                         **_run_conversation_kwargs,
                         "user_message": continued_message,
                         "system_message": workspace_system_msg + "\n\n" + continuation,
-                    })
+                    }), continuing=True)
+
+                def _check_build_result(result, *, continuing=False):
+                    if not isinstance(result, dict):
+                        return result
+                    _local_draft[0] = str(result.get("final_response") or "")
+                    if not getattr(s, "project_id", None) or result.get("completed") is False or result.get("interrupted"):
+                        return result
+                    reply = _local_draft[0].strip().lower()
+                    if _desktop_command_failures or re.search(r"\b(?:tests|checks) failed\b", reply):
+                        return {**result, "completed": False, "_desktop_build_incomplete": True,
+                                "error": "Build checks failed."}
+                    if not _live_tool_calls or continuing:
+                        if reply.startswith(("i can't ", "i can’t ", "i cannot ", "i’m unable to ", "i'm unable to ")):
+                            return {**result, "completed": False, "error": "The model refused the build."}
+                        if re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b)", reply):
+                            return {**result, "completed": False, "_desktop_build_incomplete": True,
+                                    "error": "The model did not carry out the build."}
+                    return result
 
                 def _run_local():
                     if _desktop_image_help:
                         return {"completed": False, "error": "invalid tool call: local model can't read images"}
                     if _desktop_runtime_unavailable:
                         raise ConnectionError("The selected model on this computer stopped answering.")
-                    local_result = agent.run_conversation(**_run_conversation_kwargs)
-                    if isinstance(local_result, dict):
-                        _local_draft[0] = str(local_result.get("final_response") or "")
-                        if getattr(s, "project_id", None) and _local_draft[0].strip().lower().startswith(
-                            ("tests failed", "checks failed", "the tests failed", "the checks failed")
-                        ):
-                            return {**local_result, "completed": False, "error": "The local build checks failed."}
-                    if isinstance(local_result, dict) and getattr(s, "project_id", None) and not _live_tool_calls:
-                        reply = _local_draft[0].strip().lower()
-                        if reply.startswith(("here is how you could ", "here's how you could ",
-                                             "here’s how you could ", "sorry, i cannot ",
-                                             "sorry, i can't ", "sorry, i can’t ")):
-                            return {**local_result, "completed": False, "error": "The local model did not carry out the build."}
-                        if reply.startswith(("i can’t ", "i can't ", "i cannot ", "i’m unable to ", "i'm unable to ")):
-                            return {**local_result, "completed": False, "error": "The local model refused the build."}
-                    return local_result
+                    return _check_build_result(agent.run_conversation(**_run_conversation_kwargs))
 
                 def _announce_paid_help(note):
                     if cancel_event.is_set():
@@ -11737,7 +11791,7 @@ def _run_agent_streaming(
                         if _desktop_local_only:
                             _error_message["_desktopRunId"] = stream_id
                         if desktop_help:
-                            _error_message.update(desktop_help.receipt())
+                            _apply_desktop_receipt(s, _error_message, stream_id, desktop_help.receipt())
                         s.messages.append(_error_message)
                         try:
                             s.save()
@@ -11874,9 +11928,7 @@ def _run_agent_streaming(
                 output_tokens = getattr(agent, 'session_completion_tokens', 0) or 0
                 estimated_cost = getattr(agent, 'session_estimated_cost_usd', None)
                 if _desktop_local_only:
-                    estimated_cost = (getattr(s, 'estimated_cost', 0) or 0) + (
-                        desktop_help.billed_cents / 100 if desktop_help else 0
-                    )
+                    estimated_cost = getattr(s, "estimated_cost", 0) or 0
                 cache_read_tokens = getattr(agent, 'session_cache_read_tokens', 0) or 0
                 cache_write_tokens = getattr(agent, 'session_cache_write_tokens', 0) or 0
                 prev_input_tokens = getattr(s, 'input_tokens', 0) or 0
@@ -12002,7 +12054,7 @@ def _run_agent_streaming(
                             if _desktop_local_only:
                                 _dm["_desktopRunId"] = stream_id
                             if desktop_help:
-                                _dm.update(desktop_help.receipt())
+                                _apply_desktop_receipt(s, _dm, stream_id, desktop_help.receipt())
                             elif _desktop_local_only:
                                 _dm["paid_help_cents"] = 0
                             break
@@ -13082,7 +13134,7 @@ def _run_agent_streaming(
                 if _desktop_local_only:
                     _error_message["_desktopRunId"] = stream_id
                 if desktop_help:
-                    _error_message.update(desktop_help.receipt())
+                    _apply_desktop_receipt(s, _error_message, stream_id, desktop_help.receipt())
                 s.messages.append(_error_message)
                 try:
                     s.save()
@@ -13156,9 +13208,13 @@ def _run_agent_streaming(
         # CLI/cron env fallback resumes — same lifecycle slot as the env
         # restore above.
         _reset_turn_session_identity(_turn_session_identity_tokens)
+        if desktop_help and desktop_help.rung:
+            threading.Thread(target=_settle_desktop_receipt,
+                             args=(session_id, stream_id, desktop_help), daemon=True).start()
         with STREAMS_LOCK:
             STREAMS.pop(stream_id, None)
             DESKTOP_PAID_HELP_NOTICE.pop(stream_id, None)
+            _DESKTOP_PAID_HELP_RUNS.pop(stream_id, None)
             CANCEL_FLAGS.pop(stream_id, None)
             AGENT_INSTANCES.pop(stream_id, None)  # Clean up agent instance reference
             STREAM_PARTIAL_TEXT.pop(stream_id, None)  # Clean up partial text buffer (#893)
@@ -13399,6 +13455,7 @@ def cancel_stream(stream_id: str) -> bool:
         # STREAMS-present and the ACTIVE_RUNS-only (detached) paths. The buffers
         # are keyed by stream_id independent of STREAMS membership, so a detached
         # cancel must snapshot them too or it loses the already-streamed text.
+        _cancel_paid_help = _DESKTOP_PAID_HELP_RUNS.get(stream_id)
         _snap_flag = cancel_flags.get(stream_id)
         _snap_agent = agent_instances.get(stream_id)
         # Capture the stream owner WHILE the stream still exists (#6623). The
@@ -13710,6 +13767,9 @@ def cancel_stream(stream_id: str) -> bool:
                         'provider_details_label': 'Cancellation details',
                         'timestamp': int(time.time()),
                     })
+                if os.environ.get("AMELIA_DESKTOP") == "1" and _cs.messages:
+                    _apply_desktop_receipt(_cs, _cs.messages[-1], stream_id,
+                                           _cancel_paid_help.receipt() if _cancel_paid_help else None)
                 _cs.save()
                 _cancel_session_payload = _redacted_session_payload_with_full_messages(_cs)
             except Exception:

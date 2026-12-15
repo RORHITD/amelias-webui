@@ -12644,6 +12644,9 @@ def _handle_health(handler, parsed):
         "accept_loop": _accept_loop_health(handler),
     }
     if os.environ.get("AMELIA_DESKTOP") == "1":
+        from api.desktop_document_readers import DESKTOP_ATTACHMENT_MAX_BYTES
+
+        payload["desktop_attachment_max_bytes"] = DESKTOP_ATTACHMENT_MAX_BYTES
         payload["amelia_desktop"] = 1
         payload["desktop_revision"] = os.environ.get("AMELIA_DESKTOP_BUNDLE_REVISION", "")
     if "oldest_run_age_seconds" in run_check:

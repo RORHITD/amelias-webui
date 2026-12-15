@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import re
 
+DESKTOP_ATTACHMENT_MAX_BYTES = 4_000_000
+
 # ── Documents that are not text ──────────────────────────────────────────────
 #
 # t_read_file decoded EVERY file as UTF-8 with errors="replace", so a .xlsx, a
@@ -386,8 +388,8 @@ if __name__ == "__main__":
         resource.setrlimit(resource.RLIMIT_CPU, (5, 5))
     if sys.platform.startswith("linux"):
         resource.setrlimit(resource.RLIMIT_AS, (384 * 1024 * 1024, 384 * 1024 * 1024))
-    raw = sys.stdin.buffer.read(4_000_001)
-    if len(raw) > 4_000_000:
+    raw = sys.stdin.buffer.read(DESKTOP_ATTACHMENT_MAX_BYTES + 1)
+    if len(raw) > DESKTOP_ATTACHMENT_MAX_BYTES:
         sys.exit(3)
     try:
         with tempfile.TemporaryDirectory() as work:

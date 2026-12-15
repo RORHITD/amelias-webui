@@ -257,13 +257,15 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
     assert not _desktop_image_complete(b"\xff\xd8\xff\xe0\xff\xd9", "image/jpeg")
 
 
-@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks"])
+@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
     from api.config import SESSION_AGENT_CACHE
 
     repeat_ids_on_fast = attempt == "repeated_ids"
+    checks_on_fast = attempt == "checks_on_fast"
+    climbs = repeat_ids_on_fast or checks_on_fast
     runtime_lost = attempt == "runtime_lost"
     monkeypatch.setenv("AMELIA_DESKTOP", "1")
     monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
@@ -306,15 +308,17 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             if self.model == "coding:7b":
                 replies = {
                     "refused_build": "I can't build that.",
-                    "instructions_only": "Here is how you could build it.",
+                    "instructions_only": "Create index.html and paste this code into it.",
                     "apologetic_refusal": "Sorry, I cannot create websites.",
                 }
+                if attempt == "checks_on_fast":
+                    return {"messages": messages, "completed": True, "final_response": replies["instructions_only"]}
                 if attempt == "failed_checks":
                     args = {"command": "pytest"}
                     self.tool_start_callback("test-step", "terminal", args)
                     self.tool_complete_callback("test-step", "terminal", args,
                                                 {"exit_code": 1, "output": "2 failed"})
-                    return {"messages": messages, "completed": True, "final_response": "Tests failed."}
+                    return {"messages": messages, "completed": True, "final_response": "Build complete, but 2 tests failed."}
                 if attempt in replies:
                     return {"messages": messages, "completed": True, "final_response": replies[attempt]}
                 self.tool_start_callback("first-read", "read_file", {"path": "brief.txt"})
@@ -331,6 +335,14 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 headers={"Authorization": "Bearer " + self.kwargs["api_key"]},
             ), timeout=2) as response:
                 answer = json.load(response)["choices"][0]["message"]
+            if checks_on_fast:
+                cmd = {"command": "pytest"}
+                self.tool_start_callback("check-" + self.model, "terminal", cmd)
+                self.tool_complete_callback("check-" + self.model, "terminal", cmd,
+                                            {"exit_code": 1 if self.model == "fast" else 0})
+                if self.model == "fast":
+                    return {"messages": messages, "completed": True, "final_response": "Finished building."}
+                assert "Finished building." in kwargs["user_message"]
             if self.model == "fast" and repeat_ids_on_fast:
                 for n in range(3):
                     self.tool_start_callback(f"tool-{n}", "read_file", {"path": "index.html"})
@@ -343,7 +355,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
 
     monkeypatch.setattr(streaming, "_get_ai_agent", lambda: StubAgent)
     decisions = [(200, {"to": "gpt-6-luna", "rung": "fast"})]
-    if repeat_ids_on_fast:
+    if climbs:
         decisions.append((200, {"to": "gpt-6.2-sol", "rung": "builder"}))
     with accounts_stub(decisions) as (origin, calls):
         try:
@@ -353,17 +365,20 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             )
         finally:
             SESSION_AGENT_CACHE.pop(session.session_id, None)
-    assert used == ([] if runtime_lost else ["coding:7b"]) + ["fast"] + (["builder"] if repeat_ids_on_fast else [])
+    assert used == ([] if runtime_lost else ["coding:7b"]) + ["fast"] + (["builder"] if climbs else [])
     expected = {"runtime_lost": "unreachable", "refused_build": "refused",
-                "instructions_only": "error", "apologetic_refusal": "error", "failed_checks": "error"}
+                "instructions_only": "truncated", "apologetic_refusal": "truncated",
+                "failed_checks": "truncated", "checks_on_fast": "truncated"}
     assert calls[0][2]["outcome"] == expected.get(attempt, "tool_error")
+    if checks_on_fast:
+        assert calls[2][2]["outcome"] == "truncated"
     persisted = json.loads((tmp_path / f"{session.session_id}.json").read_text())
     assert persisted["model"] == "coding:7b"
     assert persisted["model_provider"] == "custom:ollama"
-    assert persisted["estimated_cost"] == pytest.approx(0.025 if repeat_ids_on_fast else 0.0125)
+    assert persisted["estimated_cost"] == pytest.approx(0.025 if climbs else 0.0125)
     assert [m["content"] for m in persisted["messages"] if m["role"] == "user"] == [prompt]
     assert persisted["messages"][-1]["_desktopRunId"] == stream_id
-    assert persisted["messages"][-1]["paid_help_model"] == ("Fast, Builder" if repeat_ids_on_fast else "Fast")
+    assert persisted["messages"][-1]["paid_help_model"] == ("Fast, Builder" if climbs else "Fast")
     assert "taking over" in persisted["messages"][-1]["escalation_notes"][0]
 
 
@@ -522,3 +537,28 @@ def test_paid_help_announces_file_use_before_starting_engine(monkeypatch):
             looped=lambda: False, tool_limit=lambda _: False, has_reply=lambda _: False,
         )
         assert result["completed"]
+
+
+def test_late_receipt_updates_only_its_run_and_counts_once(monkeypatch):
+    from types import SimpleNamespace
+    from threading import Event
+
+    from api import streaming
+
+    prior = {"role": "assistant", "_desktopRunId": "old", "paid_help_cents": 0.25}
+    successor = {"role": "assistant", "_desktopRunId": "new", "paid_help_cents": 2}
+    saves = []
+    session = SimpleNamespace(messages=[prior, successor], estimated_cost=0.0225,
+                              save=lambda: saves.append(True))
+    settled = Event()
+    settled.set()
+    receipt = {"paid_help_cents": 1.25, "paid_help_receipt_pending": False}
+    help_turn = SimpleNamespace(_request_settled=settled, receipt=lambda: receipt)
+    monkeypatch.setattr(streaming, "get_session", lambda _: session)
+    streaming._settle_desktop_receipt("receipt-test", "old", help_turn)
+    streaming._settle_desktop_receipt("receipt-test", "old", help_turn)
+    assert session.estimated_cost == pytest.approx(0.0325)
+    assert prior["paid_help_cents"] == 1.25
+    assert prior["paid_help_receipt_pending"] is False
+    assert successor["paid_help_cents"] == 2
+    assert len(saves) == 1

@@ -241,19 +241,29 @@ def desktop_vision_model(route):
     declared = {name.strip() for name in os.environ.get("AMELIA_VISION_MODELS", "").split(",")}
     if name in declared:
         return True
-    if provider != "custom:ollama":
+    if provider == "custom:lmstudio":
+        req = Request(base.removesuffix("/v1") + "/api/v1/models")
+    elif provider == "custom:ollama":
+        req = Request(
+            base.removesuffix("/v1") + "/api/show",
+            data=json.dumps({"model": name}).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+    else:
         return False
-    req = Request(
-        base.removesuffix("/v1") + "/api/show",
-        data=json.dumps({"model": name}).encode(),
-        headers={"Content-Type": "application/json"},
-    )
     try:
         with _local_model_opener.open(req, timeout=2) as response:
             info = json.loads(response.read(2_000_000))
+        if provider == "custom:lmstudio":
+            return any(
+                isinstance(model, dict) and model.get("key") == name and model.get("type") == "llm"
+                and isinstance(model.get("capabilities"), dict)
+                and model["capabilities"].get("vision") is True
+                for model in info.get("models", [])
+            )
         caps = info.get("capabilities")
         return isinstance(caps, list) and "vision" in caps and "completion" in caps
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, TypeError):
         return False
 
 

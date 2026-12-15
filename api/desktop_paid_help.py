@@ -33,6 +33,7 @@ _OUTCOMES = {
     "tool_errors": "tool_error", "loop": "tool_error", "out_of_steps": "truncated",
     "context": "too_long", "refused": "refused", "timeout": "timeout",
     "empty": "empty", "unreachable": "unreachable", "unfinished": "error",
+    "build_incomplete": "truncated",
 }
 
 
@@ -114,6 +115,8 @@ class PaidHelp:
         self.notes = []
         self.receipt_incomplete = False
         self._charge_lock = threading.Lock()
+        self._request_settled = threading.Event()
+        self._request_settled.set()
         self._request_active = False
         self.denied = False
         self.rung = None
@@ -219,6 +222,7 @@ class PaidHelp:
                                 or relay.rung != rung or relay._request_active
                                 or relay.receipt_incomplete)
                     if not rejected:
+                        relay._request_settled.clear()
                         relay._request_active = True
                 if rejected:
                     self.send_error(409)
@@ -231,6 +235,7 @@ class PaidHelp:
                     with relay._charge_lock:
                         relay.receipt_incomplete = True
                         relay._request_active = False
+                        relay._request_settled.set()
                     raise
                 announce_note = False
                 with relay._charge_lock:
@@ -254,6 +259,7 @@ class PaidHelp:
                         denial = answer.get("error")
                         if isinstance(denial, str) and denial:
                             relay.notes.append(denial[:500])
+                    relay._request_settled.set()
                 if announce_note and not closed.is_set() and not cancelled.is_set():
                     announce(note)
                 content_type = "application/json"
@@ -343,6 +349,8 @@ def run_with_paid_help(help_turn, cancelled, local_model, task, session_id, proj
         if isinstance(result, dict):
             if tool_limit(result):
                 return result, "out_of_steps"
+            if result.get("_desktop_build_incomplete") is True:
+                return result, "build_incomplete"
             why = classify_result(result)
             if why:
                 return result, why
