@@ -143,8 +143,8 @@ def _upload_destination(session_id: str, safe_name: str) -> Path:
 
 def _session_attachment_dir(session_id: str, *, root: Path | None = None) -> Path:
     root = (root or _attachment_root()).resolve()
-    dest_dir = (root / _re.sub(r'[^\w.\-]', '_', str(session_id or 'session'))[:120]).resolve()
-    if not dest_dir.is_relative_to(root):
+    dest_dir = root / _re.sub(r'[^\w.\-]', '_', str(session_id or 'session'))[:120]
+    if dest_dir in (root, root.parent) or dest_dir.resolve() != dest_dir:
         raise ValueError('Invalid attachment directory')
     return dest_dir
 
@@ -274,15 +274,40 @@ def _handle_upload_json(handler, content_length: int):
     safe = _re.sub(r'[^A-Za-z0-9._-]', '_', Path(name).name)[:80] or 'upload'
     if safe.startswith('.'):
         safe = '_' + safe                       # never a dotfile, never ".."
-    dest_dir = STATE_DIR / 'uploads'
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / safe
-    # Do not silently overwrite something the agent already wrote.
-    stem, suffix, n_ = dest.stem, dest.suffix, 1
-    while dest.exists():
-        dest = dest_dir / f'{stem}-{n_}{suffix}'
-        n_ += 1
-    dest.write_bytes(raw)
+    session_id = body.get('session_id')
+    if session_id is not None:
+        if not isinstance(session_id, str) or not session_id:
+            return j(handler, {'error': 'Open a conversation and attach the file again.'}, status=400)
+        try:
+            session = get_session(session_id)
+        except KeyError:
+            return j(handler, {'error': 'Session not found'}, status=404)
+        if _reject_invisible_session(handler, session):
+            return True
+        inbox = _session_attachment_dir(session_id)
+        for _ in range(5):
+            dest = _upload_destination(session_id, safe)
+            try:
+                with os.fdopen(open_anchored_create_fd(inbox, dest), 'wb') as output:
+                    output.write(raw)
+                break
+            except FileExistsError:
+                continue
+        else:
+            return j(handler, {'error': 'Please upload the file again.'}, status=409)
+    else:
+        dest_dir = STATE_DIR / 'uploads'
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / safe
+        stem, suffix, n_ = dest.stem, dest.suffix, 1
+        while True:
+            try:
+                with dest.open('xb') as output:
+                    output.write(raw)
+                break
+            except FileExistsError:
+                dest = dest_dir / f'{stem}-{n_}{suffix}'
+                n_ += 1
     out = {'path': str(dest), 'kind': kind, 'bytes': len(raw), 'mime': mime}
     if kind == 'image':
         # Images travel to the model as a data URL. Kept in the response

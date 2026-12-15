@@ -926,6 +926,14 @@ def select_model(models: list[str], *, loaded: set[str] | None = None, override:
     if override and override in candidates:
         return override
 
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        candidates = [
+            model for model in candidates
+            if "dolphin3" not in model.lower() and not is_deprioritized_default(model)
+        ]
+        if not candidates:
+            return None
+
     def score(name: str) -> tuple:
         fam = _model_family(name)
         fam_rank = _KNOWN_FAMILIES.index(fam) if fam else len(_KNOWN_FAMILIES)

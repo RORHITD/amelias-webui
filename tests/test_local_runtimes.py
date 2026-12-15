@@ -324,3 +324,13 @@ def test_a_model_name_with_paths_and_symbols_is_written_as_data(own_config):
     back = cfgmod._load_yaml_config_file_raw(own_config)
     assert back["model"]["default"] == weird
     assert back["custom_providers"] == [{"name": "LM Studio", "base_url": "http://127.0.0.1:1234/v1"}]
+
+
+def test_desktop_optional_model_requires_explicit_choice(monkeypatch):
+    from api.amelia_bots import select_model
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    optional = "dolphin3:8b"
+    assert select_model([optional], loaded={optional}) is None
+    assert select_model([optional, "qwen3:8b"], loaded={optional}) == "qwen3:8b"
+    assert select_model([optional], override=optional) == optional

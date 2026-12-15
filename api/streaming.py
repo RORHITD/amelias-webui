@@ -3281,7 +3281,44 @@ def _resolve_image_input_mode(cfg: dict, active_provider: str = "", active_model
     return "native"
 
 
-def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachments, workspace: str, *, cfg: dict = None, active_provider: str = "", active_model: str = "", requested_provider: str = ""):
+def _desktop_attachment_text(attachments, session_id):
+    """Read only files from this conversation's inbox, with bounded input."""
+    from api.office_documents import preview_office_document
+    from api.upload import _session_attachment_dir
+    from api.workspace import open_anchored_fd
+
+    inbox = _session_attachment_dir(session_id)
+    contexts = []
+    for attachment in attachments:
+        raw_path = attachment.get("path")
+        if not raw_path:
+            continue
+        path = Path(raw_path).absolute()
+        if not path.is_relative_to(inbox):
+            continue
+        mime = mimetypes.guess_type(path.name)[0] or ""
+        if mime.startswith("image/"):
+            continue
+        try:
+            with os.fdopen(open_anchored_fd(inbox, path, want_dir=False), "rb") as source:
+                raw = source.read(4 * 1024 * 1024 + 1)
+            if len(raw) > 4 * 1024 * 1024:
+                raise ValueError("file is too large")
+            if path.suffix.lower() in (".docx", ".xlsx", ".pptx"):
+                content = preview_office_document(path, raw)["content"]
+            else:
+                content = raw.decode("utf-8")
+                if "\x00" in content:
+                    raise ValueError("binary file")
+        except (OSError, ValueError, ImportError, RuntimeError):
+            raise ValueError(
+                f"Your computer can't read {path.name}. Try uploading it as a text file."
+            ) from None
+        contexts.append(f"Attachment: {path.name}\n{content[:100_000]}")
+    return "\n\n".join(contexts)
+
+
+def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachments, workspace: str, *, cfg: dict = None, active_provider: str = "", active_model: str = "", requested_provider: str = "", session_id: str | None = None):
     """Build native multimodal content parts for current-turn image uploads.
 
     WebUI uploads files into the active workspace. For image files, pass the
@@ -3311,8 +3348,8 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
     # _attachment_root() helper applies expanduser+resolve and is also reused
     # by _upload_destination — single source of truth for the inbox root.
     try:
-        from api.upload import _attachment_root
-        attachment_root = _attachment_root()
+        from api.upload import _attachment_root, _session_attachment_dir
+        attachment_root = _session_attachment_dir(session_id) if session_id else _attachment_root()
         _allowed_roots = (workspace_root, attachment_root)
     except Exception:
         _allowed_roots = (workspace_root,)
@@ -10140,10 +10177,16 @@ def _run_agent_streaming(
                     })
                 return _entries
 
+            _desktop_local_only = os.environ.get("AMELIA_DESKTOP") == "1"
+            if _desktop_local_only:
+                from api.amelia_escalation import is_local_turn
+                if not is_local_turn(resolved_provider, resolved_base_url):
+                    raise ValueError("Choose a model on this computer and try again.")
+
             _fallback_chain = []
             _fallback_seen = set()
             _fallback_resolved = None
-            for _fallback_key in ('fallback_providers', 'fallback_model'):
+            for _fallback_key in (() if _desktop_local_only else ('fallback_providers', 'fallback_model')):
                 for _fb_entry in _fallback_entries(_cfg.get(_fallback_key)):
                     _identity = (
                         str(_fb_entry.get('provider') or '').strip().lower(),
@@ -10272,8 +10315,9 @@ def _run_agent_streaming(
                 _agent_kwargs['acp_command'] = _rt.get('command')
             if 'acp_args' in _agent_params:
                 _agent_kwargs['acp_args'] = _rt.get('args')
+            _credential_pool = None if _desktop_local_only else _rt.get('credential_pool')
             if 'credential_pool' in _agent_params:
-                _agent_kwargs['credential_pool'] = _rt.get('credential_pool')
+                _agent_kwargs['credential_pool'] = _credential_pool
             # Pin Honcho memory sessions to the stable WebUI session ID.
             # Without this, 'per-session' Honcho strategy creates a new Honcho
             # session on every streaming request because HonchoSessionManager is
@@ -10291,7 +10335,6 @@ def _run_agent_streaming(
                 import hashlib as _hashlib
                 import json as _json
                 from api.config import SESSION_AGENT_CACHE, SESSION_AGENT_CACHE_LOCK
-                _credential_pool = _rt.get('credential_pool')
                 _sig_blob = _json.dumps([
                     resolved_model or '',
                     _agent_cache_api_key_sig(resolved_api_key, _credential_pool),
@@ -10686,10 +10729,22 @@ def _run_agent_streaming(
                 session_id,
                 pending_async_acceptances=_pending_async_acceptances,
             )
+            if _desktop_local_only and attachments:
+                attachment_text = _desktop_attachment_text(attachments, session_id)
+                if attachment_text:
+                    workspace_ctx += "\n\n" + attachment_text + "\n\n"
+                if any(
+                    (mimetypes.guess_type(att.get("path") or "")[0] or "").startswith("image/")
+                    for att in attachments
+                ) and _resolve_image_input_mode(
+                    _cfg, resolved_provider or "", resolved_model or "",
+                    requested_provider=_session_requested_provider or "",
+                ) == "text":
+                    raise ValueError("Your computer's selected model can't read images. Choose a model that reads images and try again.")
             _agent_msg_text = msg_text
             if _process_notifications:
                 _agent_msg_text = "\n\n".join([*_process_notifications, msg_text]).strip()
-            user_message = _build_native_multimodal_message(workspace_ctx, _agent_msg_text, attachments, workspace, cfg=_cfg, active_provider=(resolved_provider or ""), active_model=(resolved_model or ""), requested_provider=(_session_requested_provider or ""))
+            user_message = _build_native_multimodal_message(workspace_ctx, _agent_msg_text, attachments, workspace, cfg=_cfg, active_provider=(resolved_provider or ""), active_model=(resolved_model or ""), requested_provider=(_session_requested_provider or ""), session_id=session_id if _desktop_local_only else None)
             _persistent_state_before = _persistent_state_snapshot(_profile_home)
             _run_conversation_kwargs = _build_run_conversation_kwargs(
                 agent.run_conversation,
@@ -10742,6 +10797,7 @@ def _run_agent_streaming(
                     active_provider=(resolved_provider or ""),
                     active_model=(resolved_model or ""),
                     requested_provider=(_session_requested_provider or ""),
+                    session_id=session_id if _desktop_local_only else None,
                 )
                 _run_conversation_kwargs["user_message"] = user_message
             _result_partial_pre_call_context = list(_previous_context_messages)
@@ -11150,7 +11206,7 @@ def _run_agent_streaming(
                         _err_label = _classification['label']
                         _err_type = _classification['type']
                         _err_hint = _classification['hint']
-                    elif _is_auth and not _self_healed:
+                    elif _is_auth and not _self_healed and not _desktop_local_only:
                         # ── Credential self-heal on 401 (#1401) ──
                         # Before emitting the error, try re-reading credentials
                         # and retrying once with a fresh agent.
@@ -12452,7 +12508,7 @@ def _run_agent_streaming(
             )
         elif _exc_is_auth:
             _heal_stale_classification = None
-            if not _self_healed:
+            if not _self_healed and os.environ.get("AMELIA_DESKTOP") != "1":
                 # ── Credential self-heal on 401 (#1401) ──
                 # Bind the session's profile so the self-heal re-resolve AND the
                 # custom-provider override below read one profile-owned snapshot

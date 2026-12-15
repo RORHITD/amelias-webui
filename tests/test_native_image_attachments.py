@@ -580,3 +580,36 @@ class TestAttachmentRootIntegration:
 
         assert isinstance(result, list)
         assert result[1]["type"] == "image_url"
+
+
+def test_desktop_json_upload_supplies_text_and_images_to_its_conversation(tmp_path, monkeypatch):
+    import io
+    import json
+    from types import SimpleNamespace
+    from api import upload
+    from api.streaming import _desktop_attachment_text
+
+    monkeypatch.setenv("HERMES_WEBUI_ATTACHMENT_DIR", str(tmp_path / "inbox"))
+    monkeypatch.setattr(upload, "get_session", lambda sid: SimpleNamespace(session_id=sid))
+    monkeypatch.setattr(upload, "_reject_invisible_session", lambda *_: False)
+    monkeypatch.setattr(upload, "j", lambda _handler, payload, **_kwargs: payload)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    png = _make_png(tmp_path / "source.png").read_bytes()
+
+    def attach(name, content, mime, kind):
+        body = json.dumps({
+            "name": name, "data": base64.b64encode(content).decode(),
+            "kind": kind, "mime": mime, "session_id": "conversation-a",
+        }).encode()
+        return upload._handle_upload_json(SimpleNamespace(rfile=io.BytesIO(body)), len(body))
+
+    attachments = _normalize_chat_attachments([
+        attach("brief.txt", b"Make the header blue", "text/plain", "file"),
+        attach("image.png", png, "image/png", "image"),
+    ])
+    assert "Make the header blue" in _desktop_attachment_text(attachments, "conversation-a")
+    assert _desktop_attachment_text(attachments, "conversation-b") == ""
+    parts = _build_native_multimodal_message("", "Read these", attachments, str(workspace), session_id="conversation-a")
+    assert parts[1]["image_url"]["url"] == f"data:image/png;base64,{base64.b64encode(png).decode()}"
+    assert _build_native_multimodal_message("", "Read these", attachments, str(workspace), session_id="conversation-b") == "Read these"

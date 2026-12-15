@@ -23700,6 +23700,11 @@ def _start_run(
         runtime_adapter_runner_enabled,
     )
 
+    if os.environ.get("AMELIA_DESKTOP") == "1" and (
+        gateway_chat_enabled or runtime_adapter_runner_enabled() or moa_config is not None
+    ):
+        return {"error": "Choose a model on this computer and try again.", "_status": 409}
+
     if runtime_adapter_enabled() or runtime_adapter_runner_enabled():
         if regeneration is not None and runtime_adapter_runner_enabled():
             return {"error": "Regeneration is not supported by the runner backend.", "code": "unsupported_regeneration_backend", "_status": 409}
@@ -24570,6 +24575,28 @@ def _handle_chat_start(handler, body, diag=None):
             return bad(handler, str(e), 500)
         except ValueError as e:
             return bad(handler, str(e))
+        if os.environ.get("AMELIA_DESKTOP") == "1" and attachments:
+            from api.upload import _attachment_root, _session_attachment_dir
+            try:
+                attachment_root = _attachment_root()
+                inbox = _session_attachment_dir(s.session_id, root=attachment_root)
+            except (ValueError, OSError, RuntimeError):
+                return bad(handler, "This conversation’s attachments are unavailable. Open a new conversation and try again.")
+            root = Path(workspace).resolve()
+            for attachment in attachments:
+                raw_path = attachment.get("path")
+                if not raw_path:
+                    continue
+                try:
+                    path = Path(raw_path).resolve(strict=True)
+                    allowed = (
+                        path.is_relative_to(inbox) if path.is_relative_to(attachment_root)
+                        else path.is_relative_to(root)
+                    )
+                except (ValueError, OSError, RuntimeError):
+                    allowed = False
+                if not allowed:
+                    return bad(handler, "This file is unavailable in this conversation. Attach it again.")
         requested_model = body.get("model") or s.model
         requested_provider = (
             body.get("model_provider")
