@@ -15,7 +15,10 @@ DESKTOP_ARCHIVE_MAX_EXPANDED_BYTES = 24_000_000
 
 
 def desktop_attachment_limits():
+    from api.helpers import MAX_BODY_BYTES
+
     return {
+        "chat_request_bytes": MAX_BODY_BYTES,
         "per_file_bytes": DESKTOP_ATTACHMENT_MAX_BYTES,
         "file_count": DESKTOP_FILE_MAX_COUNT,
         "photo_count": DESKTOP_PHOTO_MAX_COUNT,

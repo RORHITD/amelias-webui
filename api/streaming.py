@@ -3323,15 +3323,10 @@ def _desktop_image_has_payload(raw: bytes, mime: str) -> bool:
         return (len(raw) >= 57 and raw[12:16] == b"IHDR" and b"IDAT" in raw[33:]
                 and 0 < int.from_bytes(raw[16:20], "big") * int.from_bytes(raw[20:24], "big") <= DESKTOP_PHOTO_MAX_PIXELS
                 and raw.endswith(b"\0\0\0\0IEND\xaeB`\x82"))
-    if mime == "image/jpeg":
-        return (len(raw) > 32 and raw.endswith(b"\xff\xd9") and b"\xff\xda" in raw
-                and any(b"\xff" + bytes([code]) in raw for code in (0xc0, 0xc1, 0xc2, 0xc3)))
     if mime == "image/gif":
         return (len(raw) > 13 and raw.endswith(b";")
                 and 0 < int.from_bytes(raw[6:8], "little") * int.from_bytes(raw[8:10], "little") <= DESKTOP_PHOTO_MAX_PIXELS)
-    if mime == "image/webp":
-        return len(raw) >= 20 and raw[8:12] == b"WEBP" and int.from_bytes(raw[4:8], "little") + 8 == len(raw)
-    return len(raw) >= 26 and int.from_bytes(raw[2:6], "little") == len(raw)
+    return False
 
 
 def _desktop_attachment_text(attachments, session_id, workspace=None):
@@ -7435,7 +7430,7 @@ def _agent_result_terminal_failure(result) -> bool:
         return True
     if result.get('compression_exhausted'):
         return True
-    if result.get('failed') or result.get('partial'):
+    if result.get('failed') or result.get('partial') or result.get("_desktop_build_incomplete"):
         return True
     return False
 
@@ -8820,23 +8815,29 @@ DESKTOP_PAID_HELP_NOTICE: dict[str, str] = {}
 _DESKTOP_PAID_HELP_RUNS = {}
 
 
-def _desktop_check_key(command):
+def _desktop_check_key(command, workdir=None):
     """Match common build checks across quiet and verbose reruns."""
     try:
         words = shlex.split(command)
     except ValueError:
         return None
-    directory = ()
+    directory = (os.path.normpath(workdir),) if isinstance(workdir, str) and workdir else ()
     if len(words) >= 4 and words[0] == "cd" and words[2] == "&&":
-        directory = (os.path.normpath(words[1]),)
+        directory = (os.path.normpath(os.path.join(*directory, words[1])),)
         words = words[3:]
     if words[:2] in (["python", "-m"], ["python3", "-m"]):
         words = words[2:]
-    if not words or any(word in {"&&", "||", ";", "|"} for word in words):
+    if "&&" in words:
+        parts = command.split("&&")
+        keys = tuple(_desktop_check_key(part, workdir) for part in parts)
+        return keys if all(keys) else None
+    if not words or any(word in {"||", ";", "|", "--version", "-V", "--help", "-h"} for word in words):
         return None
-    if words[0] in {"pytest", "ruff", "mypy", "tsc"}:
+    if words[:1] == ["npx"]:
+        words = words[1:]
+    if words[0] in {"pytest", "ruff", "mypy", "tsc", "vitest"}:
         pass
-    elif words[:2] in (["cargo", "check"], ["cargo", "test"], ["make", "test"]):
+    elif words[:2] in (["cargo", "build"], ["cargo", "check"], ["cargo", "test"], ["make", "test"]):
         pass
     elif words[0] in {"npm", "pnpm", "yarn", "bun"} and (
         words[1:2] in (["test"], ["build"], ["lint"], ["typecheck"])
@@ -8849,8 +8850,8 @@ def _desktop_check_key(command):
     flags = {"-q", "--quiet", "-v", "--verbose"}
     if "--" in words:
         separator = words.index("--")
-        return directory + tuple(word for word in words[:separator] if word not in flags) + tuple(words[separator:])
-    return directory + tuple(word for word in words if word not in flags)
+        return directory + tuple(word for word in words[:separator] if word not in flags and not re.fullmatch(r"-[vq]+", word)) + tuple(words[separator:])
+    return directory + tuple(word for word in words if word not in flags and not re.fullmatch(r"-[vq]+", word))
 
 
 def _apply_desktop_receipt(session, message, stream_id, receipt):
@@ -10186,7 +10187,9 @@ def _run_agent_streaming(
                                                 exit_code = result.get("exit_code")
                                                 command_text = command.get("command")
                                                 if type(exit_code) is int and isinstance(command_text, str):
-                                                    check_key = _desktop_check_key(command_text)
+                                                    check_key = _desktop_check_key(
+                                                        command_text, command.get("workdir"),
+                                                    )
                                                     if check_key and exit_code:
                                                         _desktop_command_failures[check_key] = True
                                                     elif check_key:
@@ -11133,11 +11136,11 @@ def _run_agent_streaming(
                     reply = _local_draft[0].strip().lower()
                     if _desktop_command_failures:
                         return {**result, "completed": False, "_desktop_build_incomplete": True,
-                                "error": "Build checks failed."}
+                                "error": "One or more build checks are still failing."}
                     if reply:
                         if reply.startswith(("i can't ", "i can’t ", "i cannot ", "i’m unable to ", "i'm unable to ")):
                             return {**result, "completed": False, "error": "The model refused the build."}
-                        if re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b|copy (?:this|the following)(?: code)? into\b)", reply):
+                        if (not _desktop_tool_results and re.search(r"\bpaste (?:it|this|the code) into\b", reply)) or re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b|copy (?:this|the following)(?: code)? into\b)", reply):
                             return {**result, "completed": False, "_desktop_build_incomplete": True,
                                     "error": "The model did not carry out the build."}
                     return result
@@ -11568,7 +11571,12 @@ def _run_agent_streaming(
                         put('cancel', _cancel_event_payload('Cancelled by user'))
                         return
                     _err_str = str(_last_err) if _last_err else ''
-                    if _is_quota:
+                    if result.get("_desktop_build_incomplete"):
+                        _err_label = "Build incomplete"
+                        _err_type = "desktop_build_incomplete"
+                        _err_str = result["error"]
+                        _err_hint = "Review the tool results, fix the issue, and retry the build."
+                    elif _is_quota:
                         _err_label = _classification['label']
                         _err_type = _classification['type']
                         _err_hint = _classification['hint']

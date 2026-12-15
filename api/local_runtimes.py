@@ -195,7 +195,11 @@ def resolve_desktop_route(model, provider=None, *, preferred_url=None, found=Non
             custom_runtime, name = name.split(":", 1)
             prefix = f"custom:{custom_runtime}"
         hint = prefix.lower()
-    hint = hint.removeprefix("custom:").replace("-", "")
+    else:
+        prefix = re.match(r"^(ollama|lm-?studio|llamafile|llama\.cpp|llamacpp|vllm|mlx)[:/](.+)$", name, re.I)
+        if prefix:
+            hint, name = prefix[1].lower(), prefix[2]
+    hint = hint.removeprefix("custom:").replace("-", "").replace(".", "")
     if hint == "llamacpp":
         hint = "mlx"
     if hint in {"", "auto", "default", "custom", "local"}:

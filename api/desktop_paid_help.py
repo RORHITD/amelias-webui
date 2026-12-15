@@ -371,8 +371,11 @@ def run_with_paid_help(help_turn, cancelled, local_model, task, session_id, proj
         note = help_turn.choose(local_model, task, reason, cancelled)
         if not note or cancelled.is_set():
             break
-        notice(note + " Paid help may receive your prompt and relevant file content.")
-        with help_turn.engine_route(cancelled, session_id, project_id, note, notice) as route:
+        disclosure = note + " Paid help may receive your prompt and relevant file content."
+        if disclosure not in help_turn.notes:
+            help_turn.notes.append(disclosure)
+        notice(disclosure)
+        with help_turn.engine_route(cancelled, session_id, project_id, disclosure, notice) as route:
             if cancelled.is_set():
                 break
             result, reason = run(partial(run_paid, route, continuation_prompt(reason)))

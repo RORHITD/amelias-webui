@@ -264,7 +264,7 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
     assert not _desktop_image_complete(b"\xff\xd8\xff\xe0\xff\xd9", "image/jpeg")
 
 
-@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "read_then_instructions", "save_instructions", "local_success", "cargo_rerun", "npm_probe",
+@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "exhausted_checks", "read_then_instructions", "save_instructions", "local_success", "cargo_rerun", "npm_probe",
     "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
@@ -272,7 +272,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     from api.config import SESSION_AGENT_CACHE
 
     repeat_ids_on_fast = attempt == "repeated_ids"
-    checks_on_fast = attempt == "checks_on_fast"
+    exhausted = attempt == "exhausted_checks"
+    checks_on_fast = attempt in {"checks_on_fast", "exhausted_checks"}
     climbs = repeat_ids_on_fast or checks_on_fast
     runtime_lost = attempt == "runtime_lost"
     local_success = attempt in {"local_success", "cargo_rerun", "npm_probe"}
@@ -360,7 +361,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                         self.tool_start_callback(step, "terminal", {"command": command})
                         self.tool_complete_callback(step, "terminal", {"command": command}, {"exit_code": code})
                     return {"messages": messages, "completed": True, "final_response": "All 12 passed. No tests failed."}
-                if attempt == "checks_on_fast":
+                if checks_on_fast:
                     return {"messages": messages, "completed": True, "final_response": replies["instructions_only"]}
                 if failed_checks:
                     args = {"command": {
@@ -395,7 +396,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 }.get(attempt, "pytest -q")}
                 self.tool_start_callback("check-" + self.model, "terminal", cmd)
                 self.tool_complete_callback("check-" + self.model, "terminal", cmd,
-                                            {"exit_code": int(checks_on_fast and self.model == "fast")})
+                                            {"exit_code": int(exhausted or (checks_on_fast and self.model == "fast"))})
                 if checks_on_fast:
                     if self.model == "fast":
                         return {"messages": messages, "completed": True, "final_response": "Finished building."}
@@ -440,7 +441,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     assert used == ([] if runtime_lost else ["coding:7b"]) + ["fast"] + (["builder"] if climbs else [])
     expected = {"runtime_lost": "unreachable", "refused_build": "refused",
                 "instructions_only": "truncated", "apologetic_refusal": "truncated",
-                "failed_checks": "truncated", "checks_on_fast": "truncated",
+                "failed_checks": "truncated", "checks_on_fast": "truncated", "exhausted_checks": "truncated",
                 "read_then_instructions": "truncated", "save_instructions": "truncated",
                 "pnpm_failure": "truncated", "subdirectory_failure": "truncated",
                 "copy_instructions": "truncated"}
@@ -454,6 +455,12 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     assert persisted["model"] == "coding:7b"
     assert persisted["model_provider"] == "custom:ollama"
     assert persisted["estimated_cost"] == pytest.approx(0.025 if climbs else 0.0125)
+    if exhausted:
+        assert all(event != "done" for event, _ in q.queue)
+        assert any("still failing" in str(payload) for _, payload in q.queue)
+        assert "still failing" in persisted["messages"][-1]["content"]
+        assert persisted["messages"][-1]["paid_help_cents"] == pytest.approx(2.5)
+        return
     done, = [payload for event, payload in q.queue if event == "done"]
     assert done["usage"]["estimated_cost"] == pytest.approx(persisted["estimated_cost"])
     assert done["usage"]["paid_help_receipt_pending"] is False
@@ -461,6 +468,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     assert persisted["messages"][-1]["_desktopRunId"] == stream_id
     assert persisted["messages"][-1]["paid_help_model"] == ("Fast, Builder" if climbs else "Fast")
     assert "taking over" in persisted["messages"][-1]["escalation_notes"][0]
+    assert "relevant file content" in persisted["messages"][-1]["escalation_notes"][0]
 
 
 @pytest.mark.parametrize("result", [
@@ -732,3 +740,37 @@ def test_archive_reader_rejects_the_first_entry_above_the_published_limit(tmp_pa
         output.writestr("extra.txt", "hello")
     with pytest.raises(OverflowError, match=f"{limit} entries"):
         _chat_document(archive, 100_000)
+
+
+@pytest.mark.parametrize("pick", ["lmstudio:reader", "local:lmstudio:reader", "lmstudio/reader"])
+def test_explicit_runtime_selection_keeps_duplicate_model_identity(pick):
+    from api.local_runtimes import resolve_desktop_route
+
+    runtimes = [
+        {"provider": "ollama", "base_url": "http://127.0.0.1:11434/v1", "models": ["reader"]},
+        {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "models": ["reader"]},
+    ]
+    assert resolve_desktop_route(pick, found=runtimes) == (
+        "reader", "custom:lmstudio", "http://127.0.0.1:1234/v1",
+    )
+
+
+def test_check_tracking_uses_operation_target_and_working_directory():
+    from api.streaming import _desktop_check_key
+
+    assert _desktop_check_key("pytest") == _desktop_check_key("pytest -vv")
+    assert _desktop_check_key("tsc --version") is None
+    assert _desktop_check_key("npm test", "web") != _desktop_check_key("npm test", "api")
+    assert _desktop_check_key("cargo build")
+    assert _desktop_check_key("npx vitest run")
+    assert _desktop_check_key("npm run build && npm test")
+
+
+@pytest.mark.parametrize("mime,raw", [
+    ("image/jpeg", b"\xff\xd8\xff\xc0" + b"0" * 32 + b"\xff\xda\xff\xd9"),
+    ("image/webp", b"RIFF\x0c\x00\x00\x00WEBP" + b"0" * 8),
+])
+def test_without_decoder_reject_images_with_unverified_dimensions(mime, raw):
+    from api.streaming import _desktop_image_has_payload
+
+    assert not _desktop_image_has_payload(raw, mime)
