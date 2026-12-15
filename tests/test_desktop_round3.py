@@ -53,10 +53,7 @@ def test_desktop_delivers_generic_and_extensionless_images(tmp_path, monkeypatch
     monkeypatch.setenv("HERMES_WEBUI_ATTACHMENT_DIR", str(tmp_path / "attachments"))
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    png = base64.b64decode(
-        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGNgAAAAAgAB"
-        "SK+kcQAAAABJRU5ErkJggg=="
-    )
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYPj/HwADAgH/5ncLrgAAAABJRU5ErkJggg==")
     for name, mime in [("photo.png", "application/octet-stream"), ("capture", "image/png")]:
         path = workspace / name
         path.write_bytes(png)

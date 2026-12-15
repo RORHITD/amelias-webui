@@ -3290,14 +3290,33 @@ def _desktop_attachment_image_mime(attachment, path):
 
 
 def _desktop_image_complete(raw: bytes, mime: str) -> bool:
-    """Reject incomplete image containers before passing their bytes through."""
+    """Require an image container with a readable pixel payload."""
     if not any(magic and raw.startswith(magic) and mime in types
                for magic, types in _IMAGE_MAGIC.items()):
         return False
+    try:
+        from io import BytesIO
+        from PIL import Image
+    except ImportError:
+        return _desktop_image_has_payload(raw, mime)
+    try:
+        with Image.open(BytesIO(raw)) as image:
+            if Image.MIME.get(image.format) != mime or image.width * image.height > 16_000_000:
+                return False
+            image.load()
+        return True
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return False
+
+
+def _desktop_image_has_payload(raw: bytes, mime: str) -> bool:
+    """Minimum structure checks when the engine has no image decoder."""
     if mime == "image/png":
-        return len(raw) >= 45 and raw[12:16] == b"IHDR" and raw.endswith(b"\0\0\0\0IEND\xaeB`\x82")
+        return (len(raw) >= 57 and raw[12:16] == b"IHDR" and b"IDAT" in raw[33:]
+                and raw.endswith(b"\0\0\0\0IEND\xaeB`\x82"))
     if mime == "image/jpeg":
-        return len(raw) > 4 and raw.endswith(b"\xff\xd9")
+        return (len(raw) > 32 and raw.endswith(b"\xff\xd9") and b"\xff\xda" in raw
+                and any(b"\xff" + bytes([code]) in raw for code in (0xc0, 0xc1, 0xc2, 0xc3)))
     if mime == "image/gif":
         return len(raw) > 13 and raw.endswith(b";")
     if mime == "image/webp":
@@ -3332,8 +3351,8 @@ def _desktop_attachment_text(attachments, session_id, workspace=None):
             continue
         try:
             with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
-                raw = source.read(4 * 1024 * 1024 + 1)
-            if len(raw) > 4 * 1024 * 1024:
+                raw = source.read(4_000_001)
+            if len(raw) > 4_000_000:
                 raise ValueError("file is too large")
             suffix = path.suffix.lower()
             if suffix in DOC_SUFFIXES or suffix == ".zip":
@@ -3421,8 +3440,8 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
                 if root is None or not path.is_relative_to(root):
                     raise ValueError("attachment unavailable")
                 with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
-                    raw = source.read(_NATIVE_IMAGE_MAX_BYTES + 1)
-                if len(raw) > _NATIVE_IMAGE_MAX_BYTES or not _desktop_image_complete(raw, mime):
+                    raw = source.read(4_000_001)
+                if len(raw) > 4_000_000 or not _desktop_image_complete(raw, mime):
                     raise ValueError("invalid image")
                 data = base64.b64encode(raw).decode("ascii")
             except (OSError, ValueError, RuntimeError):
@@ -8794,6 +8813,7 @@ def _run_agent_streaming(
     model_provider=None,
     goal_related=False,
     moa_config=None,
+    desktop_help=None,
 ):
     """Run agent in background thread, writing SSE events to STREAMS[stream_id].
 
@@ -8802,6 +8822,9 @@ def _run_agent_streaming(
     """
     _turn_route_model = model
     _turn_route_provider = model_provider
+    _desktop_local_only = os.environ.get("AMELIA_DESKTOP") == "1"
+    if not _desktop_local_only or ephemeral:
+        desktop_help = None
     q = STREAMS.get(stream_id)
     if q is None:
         # The stream was cancelled before the worker started; the route layer
@@ -9827,6 +9850,18 @@ def _run_agent_streaming(
                 }])
                 return True
 
+            from api.amelia_escalation import LoopDetector
+
+            _loop_detector = LoopDetector() if desktop_help else None
+            _loop_detected = False
+
+            def _watch_tool(name, args):
+                nonlocal _loop_detected
+                if _loop_detector is not None and not cancel_event.is_set() and not _loop_detected:
+                    _loop_detected = _loop_detector.observe(name, args)
+                    if _loop_detected:
+                        agent.interrupt("Repeated tool call")
+
             def on_tool(*cb_args, **cb_kwargs):
                 nonlocal _reasoning_segments, _current_reasoning_idx, _tool_boundary_advanced
                 # #4729: a tool boundary closes/reorders the live reasoning stream — flush
@@ -9890,6 +9925,7 @@ def _run_agent_streaming(
                     return
 
                 if event_type in (None, 'tool.started'):
+                    _watch_tool(name, args)
                     _live_tool_calls.append({
                         'name': name,
                         'args': args if isinstance(args, dict) else {},
@@ -10004,6 +10040,8 @@ def _run_agent_streaming(
 
             def on_tool_start(tool_call_id, name, args):
                 try:
+                    if not tool_call_id or tool_call_id not in _live_tool_event_start_ids:
+                        _watch_tool(name, args)
                     _record_live_tool_start(tool_call_id, name, args)
                     if tool_call_id and tool_call_id not in _live_tool_event_start_ids:
                         _live_tool_event_start_ids.add(tool_call_id)
@@ -10132,47 +10170,79 @@ def _run_agent_streaming(
             # detached worker for a NAMED profile paired that profile's endpoint
             # with the DEFAULT profile's API key (finding #3). No-op for the
             # default/root profile.
-            with profiles_api.profile_scope_for_detached_worker(
-                _resolved_profile_name, "model + credential resolution", logger_override=logger
-            ):
-                warm_models_catalog_provenance_if_cold()
-                resolved_model, resolved_provider, resolved_base_url = resolve_model_provider(
-                    model_with_provider_context(model, provider_context),
-                    explicitly_picked=_explicitly_picked,
-                )
-                configured_base_url = resolved_base_url
-
-                # Resolve API key via Hermes runtime provider (matches gateway behaviour).
-                # Pass the resolved provider so non-default providers get their own credentials.
-                resolved_api_key = None
-                try:
-                    from api.oauth import resolve_runtime_provider_with_anthropic_env_lock
-                    from hermes_cli.runtime_provider import resolve_runtime_provider
-                    _rt = resolve_runtime_provider_with_anthropic_env_lock(
-                        resolve_runtime_provider,
-                        requested=resolved_provider,
-                        target_model=resolved_model,
+            _desktop_image_help = False
+            if _desktop_local_only:
+                from api.local_runtimes import detect, desktop_vision_model, resolve_desktop_route
+                found = detect()
+                route = resolve_desktop_route(model, provider_context, found=found)
+                if route is None:
+                    raise ValueError("Choose a model installed on this computer and try again.")
+                if any(_desktop_attachment_image_mime(att, Path(att.get("path") or ""))
+                       for att in (attachments or ())) and not desktop_vision_model(route):
+                    choices = (
+                        (runtime["pick"], f'custom:{runtime["provider"]}', runtime["base_url"])
+                        for runtime in found if runtime.get("pick")
                     )
-                    resolved_api_key = _rt.get("api_key")
-                    if not resolved_provider:
-                        resolved_provider = _rt.get("provider")
-                    resolved_base_url = _runtime_preferred_base_url(
-                        _rt, resolved_provider, configured_base_url
+                    alternative = next((entry for entry in choices if desktop_vision_model(entry)), None)
+                    if alternative is None:
+                        from api.amelia_bots import select_model
+                        for runtime in found:
+                            vision = [
+                                name for name in runtime["models"]
+                                if desktop_vision_model((name, f'custom:{runtime["provider"]}', runtime["base_url"]))
+                            ]
+                            choice = select_model(vision, loaded=set(runtime.get("loaded") or []))
+                            if choice:
+                                alternative = choice, f'custom:{runtime["provider"]}', runtime["base_url"]
+                                break
+                    if alternative is not None:
+                        route = alternative
+                    else:
+                        _desktop_image_help = True
+                resolved_model, _session_requested_provider, resolved_base_url = route
+                resolved_provider, resolved_api_key = "custom", "local"
+            else:
+                with profiles_api.profile_scope_for_detached_worker(
+                    _resolved_profile_name, "model + credential resolution", logger_override=logger
+                ):
+                    warm_models_catalog_provenance_if_cold()
+                    resolved_model, resolved_provider, resolved_base_url = resolve_model_provider(
+                        model_with_provider_context(model, provider_context),
+                        explicitly_picked=_explicitly_picked,
                     )
-                except Exception as _e:
-                    print(f"[webui] WARNING: resolve_runtime_provider failed: {_e}", flush=True)
+                    configured_base_url = resolved_base_url
 
-                # Named custom providers (custom:slug) may not be resolvable by
-                # hermes_cli.runtime_provider directly. Fall back to config.yaml
-                # custom_providers[] so WebUI can pass explicit creds/base_url.
-                # Preserve the pre-canonicalization identity so image routing can
-                # still select the exact custom_providers entry after the rewrite
-                # to "custom" below.
-                _session_requested_provider = resolved_provider
-                resolved_provider, resolved_api_key, resolved_base_url = _resolve_custom_provider_runtime_overrides(
-                    resolved_provider, resolved_api_key, resolved_base_url,
-                    profile_name=_resolved_profile_name,
-                )
+                    # Resolve API key via Hermes runtime provider (matches gateway behaviour).
+                    # Pass the resolved provider so non-default providers get their own credentials.
+                    resolved_api_key = None
+                    try:
+                        from api.oauth import resolve_runtime_provider_with_anthropic_env_lock
+                        from hermes_cli.runtime_provider import resolve_runtime_provider
+                        _rt = resolve_runtime_provider_with_anthropic_env_lock(
+                            resolve_runtime_provider,
+                            requested=resolved_provider,
+                            target_model=resolved_model,
+                        )
+                        resolved_api_key = _rt.get("api_key")
+                        if not resolved_provider:
+                            resolved_provider = _rt.get("provider")
+                        resolved_base_url = _runtime_preferred_base_url(
+                            _rt, resolved_provider, configured_base_url
+                        )
+                    except Exception as _e:
+                        print(f"[webui] WARNING: resolve_runtime_provider failed: {_e}", flush=True)
+
+                    # Named custom providers (custom:slug) may not be resolvable by
+                    # hermes_cli.runtime_provider directly. Fall back to config.yaml
+                    # custom_providers[] so WebUI can pass explicit creds/base_url.
+                    # Preserve the pre-canonicalization identity so image routing can
+                    # still select the exact custom_providers entry after the rewrite
+                    # to "custom" below.
+                    _session_requested_provider = resolved_provider
+                    resolved_provider, resolved_api_key, resolved_base_url = _resolve_custom_provider_runtime_overrides(
+                        resolved_provider, resolved_api_key, resolved_base_url,
+                        profile_name=_resolved_profile_name,
+                    )
 
             # Read per-profile config at call time (not module-level snapshot).
             # The streaming worker is a detached thread that does NOT inherit the
@@ -10254,7 +10324,6 @@ def _run_agent_streaming(
                     })
                 return _entries
 
-            _desktop_local_only = os.environ.get("AMELIA_DESKTOP") == "1"
             if _desktop_local_only:
                 from api.local_runtimes import verified_desktop_model
                 if not verified_desktop_model(resolved_provider, resolved_base_url, resolved_model):
@@ -10810,18 +10879,12 @@ def _run_agent_streaming(
                 attachment_text = _desktop_attachment_text(attachments, session_id, workspace)
                 if attachment_text:
                     workspace_ctx += "\n\n" + attachment_text + "\n\n"
-                if any(
-                    _desktop_attachment_image_mime(att, Path(att.get("path") or ""))
-                    for att in attachments
-                ) and _resolve_image_input_mode(
-                    _cfg, resolved_provider or "", resolved_model or "",
-                    requested_provider=_session_requested_provider or "",
-                ) == "text":
-                    raise ValueError("Your computer's selected model can't read images. Choose a model that reads images and try again.")
+            if _desktop_image_help and desktop_help is None:
+                raise ValueError("Your computer can't read images with its installed models. Download a model that reads images, or attach the text and try again.")
             _agent_msg_text = msg_text
             if _process_notifications:
                 _agent_msg_text = "\n\n".join([*_process_notifications, msg_text]).strip()
-            user_message = _build_native_multimodal_message(workspace_ctx, _agent_msg_text, attachments, workspace, cfg=_cfg, active_provider=(resolved_provider or ""), active_model=(resolved_model or ""), requested_provider=(_session_requested_provider or ""), session_id=session_id if _desktop_local_only else None)
+            user_message = _build_native_multimodal_message(workspace_ctx, _agent_msg_text, attachments, workspace, cfg=None if _desktop_local_only else _cfg, active_provider=(resolved_provider or ""), active_model=(resolved_model or ""), requested_provider=(_session_requested_provider or ""), session_id=session_id if _desktop_local_only else None)
             _persistent_state_before = _persistent_state_snapshot(_profile_home)
             _run_conversation_kwargs = _build_run_conversation_kwargs(
                 agent.run_conversation,
@@ -10870,7 +10933,7 @@ def _run_agent_streaming(
                     _agent_msg_text,
                     attachments,
                     workspace,
-                    cfg=_cfg,
+                    cfg=None if _desktop_local_only else _cfg,
                     active_provider=(resolved_provider or ""),
                     active_model=(resolved_model or ""),
                     requested_provider=(_session_requested_provider or ""),
@@ -10878,7 +10941,50 @@ def _run_agent_streaming(
                 )
                 _run_conversation_kwargs["user_message"] = user_message
             _result_partial_pre_call_context = list(_previous_context_messages)
-            result = agent.run_conversation(**_run_conversation_kwargs)
+            if desktop_help is None:
+                result = agent.run_conversation(**_run_conversation_kwargs)
+            else:
+                from api.desktop_paid_help import run_with_paid_help
+
+                def _run_paid(route, continuation):
+                    nonlocal _loop_detected, agent
+                    _loop_detector.reset()
+                    _loop_detected = False
+                    _captured_terminal_error[0] = None
+                    kwargs = {**_agent_kwargs, **route, "fallback_model": None}
+                    for option in ("request_overrides", "reasoning_config", "acp_command",
+                                   "acp_args", "credential_pool", "api_mode"):
+                        kwargs.pop(option, None)
+                    if "max_iterations" in _agent_params:
+                        kwargs["max_iterations"] = min(kwargs.get("max_iterations", 16), 16)
+                    if "max_tokens" in _agent_params:
+                        kwargs["max_tokens"] = min(kwargs.get("max_tokens", 4096), 4096)
+                    replacement = _AIAgent(**kwargs)
+                    with STREAMS_LOCK:
+                        if cancel_event.is_set():
+                            return {"interrupted": True}
+                        agent = replacement
+                        AGENT_INSTANCES[stream_id] = agent
+                    return agent.run_conversation(**{
+                        **_run_conversation_kwargs,
+                        "system_message": workspace_system_msg + "\n\n" + continuation,
+                    })
+
+                result = run_with_paid_help(
+                    desktop_help, cancel_event, resolved_model, msg_text, session_id,
+                    getattr(s, "project_id", None),
+                    run_local=lambda: (
+                        {"completed": False, "error": "invalid tool call: local model can't read images"}
+                        if _desktop_image_help else agent.run_conversation(**_run_conversation_kwargs)
+                    ),
+                    run_paid=_run_paid,
+                    notice=lambda note: put("warning", {"message": note}),
+                    looped=lambda: _loop_detected,
+                    tool_limit=_agent_result_tool_limit_reached,
+                    has_reply=lambda reply: _assistant_reply_added_after_current_turn(
+                        reply.get("messages") or [], _previous_context_messages, msg_text,
+                    ),
+                )
             _active_turn_identity = _resolve_active_turn_authority(
                 _active_turn_identity,
                 result=result,
@@ -11552,6 +11658,8 @@ def _run_agent_streaming(
                             _error_message['provider_details_label'] = 'Interruption details'
                         elif _err_type == 'tool_limit_reached':
                             _error_message['provider_details_label'] = 'Terminal state details'
+                        if desktop_help:
+                            _error_message.update(desktop_help.receipt())
                         s.messages.append(_error_message)
                         try:
                             s.save()
@@ -11687,6 +11795,10 @@ def _run_agent_streaming(
                 input_tokens = getattr(agent, 'session_prompt_tokens', 0) or 0
                 output_tokens = getattr(agent, 'session_completion_tokens', 0) or 0
                 estimated_cost = getattr(agent, 'session_estimated_cost_usd', None)
+                if _desktop_local_only:
+                    estimated_cost = (getattr(s, 'estimated_cost', 0) or 0) + (
+                        desktop_help.billed_cents / 100 if desktop_help else 0
+                    )
                 cache_read_tokens = getattr(agent, 'session_cache_read_tokens', 0) or 0
                 cache_write_tokens = getattr(agent, 'session_cache_write_tokens', 0) or 0
                 prev_input_tokens = getattr(s, 'input_tokens', 0) or 0
@@ -11809,6 +11921,8 @@ def _run_agent_streaming(
                                 _dm['_firstTokenMs'] = _ttft_ms
                             if _used_model:
                                 _dm['_usedModel'] = _used_model
+                            if desktop_help:
+                                _dm.update(desktop_help.receipt())
                             break
                 # Persist context window data on the session so the context-ring
                 # indicator survives a page reload (#1318). Must run BEFORE
@@ -12883,6 +12997,8 @@ def _run_agent_streaming(
                     _error_message['provider_details_label'] = 'Cancellation details'
                 elif _exc_type == 'interrupted':
                     _error_message['provider_details_label'] = 'Interruption details'
+                if desktop_help:
+                    _error_message.update(desktop_help.receipt())
                 s.messages.append(_error_message)
                 try:
                     s.save()

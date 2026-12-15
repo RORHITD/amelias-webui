@@ -103,17 +103,19 @@ def test_fallback_chain_order_and_desktop_suppression(monkeypatch):
     code = dedent("            " + block)
     first = {"provider": "one", "model": "first"}
     second = {"provider": "two", "model": "second"}
+    legacy = {"provider": "three", "model": "legacy"}
     for desktop in (False, True):
         namespace = {
             "os": SimpleNamespace(environ={"AMELIA_DESKTOP": "1"} if desktop else {}),
+            "_desktop_local_only": desktop,
             "resolved_provider": "ollama",
             "resolved_base_url": "http://127.0.0.1:11434",
             "resolved_model": "local-model",
-            "_cfg": {"fallback_providers": [first, first, second], "fallback_model": first},
+            "_cfg": {"fallback_providers": [first, first, second], "fallback_model": legacy},
         }
         exec(code, namespace)
         chain = namespace["_fallback_resolved"]
         if desktop:
             assert chain is None
         else:
-            assert [entry["model"] for entry in chain] == ["first", "second"]
+            assert [entry["model"] for entry in chain] == ["first", "second", "legacy"]

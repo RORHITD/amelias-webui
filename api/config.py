@@ -4777,7 +4777,8 @@ def _apply_advanced_model_options(model_cfg: dict, advanced: dict | None) -> Non
         model_cfg["api_key"] = api_key
 
 
-def set_hermes_default_model(model_id: str, provider: str | None = None, advanced: dict | None = None) -> dict:
+def set_hermes_default_model(model_id: str, provider: str | None = None, advanced: dict | None = None,
+                             *, verified_route: tuple[str, str, str] | None = None) -> dict:
     """Persist the Hermes default model in config.yaml and reload runtime config."""
     selected_model = str(model_id or "").strip()
     if not selected_model:
@@ -4795,7 +4796,7 @@ def set_hermes_default_model(model_id: str, provider: str | None = None, advance
 
         previous_provider = str(model_cfg.get("provider") or "").strip()
         requested_provider = str(provider or "").strip()
-        resolved_model, resolved_provider, resolved_base_url = resolve_model_provider(
+        resolved_model, resolved_provider, resolved_base_url = verified_route or resolve_model_provider(
             selected_model
         )
         # Persist the resolved bare/slash form, NOT the `@provider:` prefix. The

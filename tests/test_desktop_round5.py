@@ -1,0 +1,296 @@
+"""Desktop release regressions against isolated runtimes and accounts stubs."""
+
+from contextlib import contextmanager
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+from threading import Event, Thread
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+from zipfile import ZipFile
+
+import pytest
+
+
+@contextmanager
+def accounts_stub(decisions):
+    requests = []
+
+    class Accounts(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            requests.append((self.path, dict(self.headers.items()), body))
+            if self.path == "/v1/machines/next-model":
+                status, answer = decisions.pop(0)
+            else:
+                status, answer = 200, {
+                    "id": "reply", "created": 1, "model": body["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Finished"},
+                                 "finish_reason": "stop"}],
+                    "_amelia": {"billedCents": 1.25},
+                }
+            raw = json.dumps(answer).encode()
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Accounts) as server:
+        task = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        task.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", requests
+        finally:
+            server.shutdown()
+            task.join()
+
+
+def policy_headers(pool="both", cap="builder"):
+    return {
+        "x-amelia-pool": pool, "x-amelia-rung-cap": cap, "x-amelia-payer": "sender-token",
+        "x-amelia-connector": sha256(b"amelia-connector:machine-token").hexdigest(),
+    }
+
+
+def make_help(monkeypatch, origin, headers=None, body=None):
+    from api import desktop_paid_help
+
+    monkeypatch.setattr(desktop_paid_help, "_machine_token", lambda: "machine-token")
+    monkeypatch.setenv("AMELIA_API", origin)
+    return desktop_paid_help.request_paid_help(headers or policy_headers(), body or {})
+
+
+def finish(thunk, local, paid, *, cancel=None, looped=lambda: False):
+    from api.desktop_paid_help import run_with_paid_help
+
+    return run_with_paid_help(
+        thunk, cancel or Event(), "coding:7b", "Use blue and save preferences", "private-session",
+        "one-project", run_local=local, run_paid=paid, notice=lambda _: None, looped=looped,
+        tool_limit=lambda result: result.get("turn_exit_reason") == "max_iterations_reached",
+        has_reply=lambda _: False,
+    )
+
+
+def test_paid_help_gates_build_rung_and_uses_verified_sender_and_ledger(monkeypatch):
+    with accounts_stub([(200, {"to": "gpt-6.2-sol", "rung": "builder"})]) as (origin, requests):
+        helper = make_help(monkeypatch, origin)
+
+        def paid(route, continuation):
+            assert route["model"] == "builder"
+            assert "Check what is already" in continuation
+            assert "machine-token" not in repr(route)
+            url = route["base_url"] + "/chat/completions"
+            data = json.dumps({"model": "builder", "stream": True,
+                               "messages": [{"role": "user", "content": "Use blue"}]}).encode()
+            request = Request(url, data=data)
+            with pytest.raises(HTTPError) as invalid:
+                urlopen(request, timeout=2)
+            assert invalid.value.code == 404
+            request.add_header("Authorization", "Bearer " + route["api_key"])
+            with urlopen(request, timeout=2) as reply:
+                assert reply.headers["Content-Type"] == "text/event-stream"
+                content = reply.read()
+            assert b"Finished" in content and content.endswith(b"data: [DONE]\n\n")
+            return {"completed": True, "final_response": "Finished"}
+
+        result = finish(helper, lambda: {"completed": False, "turn_exit_reason": "max_iterations_reached"}, paid)
+        assert result["completed"]
+        assert [request[0] for request in requests] == ["/v1/machines/next-model", "/v1/machines/model"]
+        assert requests[0][2]["model"] == "local:coding:7b"
+        assert requests[0][2]["outcome"] == "truncated"
+        for _, headers, _ in requests:
+            assert {k.lower(): v for k, v in headers.items()}["x-amelia-payer"] == "sender-token"
+            assert headers["X-Machine-Token"] == "machine-token"
+        assert requests[1][2]["session"] == "private-session"
+        assert requests[1][2]["project"] == "one-project"
+        assert helper.receipt()["paid_help_cents"] == 1.25
+        assert "Builder is taking over" in helper.receipt()["escalation_notes"][0]
+
+
+@pytest.mark.parametrize("pool", ["own", "house", ""])
+def test_own_and_missing_policy_cannot_open_paid_help(monkeypatch, pool):
+    headers = policy_headers(pool)
+    assert make_help(monkeypatch, "http://127.0.0.1:1", headers) is None
+    forged = {**policy_headers(), "x-amelia-connector": "wrong"}
+    assert make_help(monkeypatch, "http://127.0.0.1:1", forged) is None
+
+
+@pytest.mark.parametrize("outcome", ["loop", "empty", "bad tool", "refused", "timeout"])
+def test_denied_or_cancelled_turn_never_calls_paid_model(monkeypatch, outcome):
+    with accounts_stub([(200, {"to": "", "ask": "Approve the model before it can continue."})]) as (origin, requests):
+        helper = make_help(monkeypatch, origin)
+        errors = {
+            "loop": "repeated",
+            "empty": "empty response",
+            "bad tool": "invalid tool call",
+            "refused": "model refused",
+        }
+
+        def local():
+            if outcome == "timeout":
+                raise TimeoutError("Local model timed out")
+            return {"completed": False, "error": errors[outcome]}
+
+        def unexpected(*args):
+            pytest.fail("A denied turn started a paid model")
+
+        finish(helper, local, unexpected, looped=lambda: outcome == "loop")
+        assert helper.receipt()["paid_help_cents"] == 0
+        assert [request[0] for request in requests] == ["/v1/machines/next-model"]
+        assert requests[0][2]["outcome"] == {
+            "loop": "tool_error", "empty": "empty", "bad tool": "tool_error",
+            "refused": "refused", "timeout": "timeout",
+        }[outcome]
+        cancelled = Event()
+        cancelled.set()
+        finish(helper, lambda: {"completed": False}, unexpected, cancel=cancelled)
+        finish(helper, lambda: {"completed": True, "final_response": "Free"}, unexpected)
+        assert len(requests) == 1
+
+
+def test_ladder_advances_one_rung_and_stops_at_trial_cap(monkeypatch):
+    decisions = [(200, {"to": "gpt-6-luna", "rung": "fast"}),
+                 (200, {"to": "gpt-6.2-sol", "rung": "builder"})]
+    with accounts_stub(decisions) as (origin, requests):
+        helper = make_help(monkeypatch, origin)
+        asked = []
+
+        def paid(route, _):
+            asked.append(route["model"])
+            return {"completed": False, "error": "model refused"}
+
+        finish(helper, lambda: {"completed": False}, paid)
+        assert asked == ["fast", "builder"]
+        assert [row[2]["model"] for row in requests] == ["local:coding:7b", "gpt-6-luna"]
+
+
+def test_workspace_history_and_route_are_scoped(tmp_path, monkeypatch):
+    from api import desktop_session, local_runtimes
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    with pytest.raises(ValueError, match="isn't saved"):
+        desktop_session.project_workspace("missing-project", False)
+    assert desktop_session.project_workspace("blue-site", True) == str(tmp_path / "Amelia Projects" / "blue-site")
+    scope = "01234567-89ab-4cde-8fab-0123456789ab"
+    assert desktop_session.project_workspace("blue-site", True, scope) == str(
+        tmp_path / "Amelia Projects" / "Companies" / scope / "blue-site"
+    )
+    with pytest.raises(ValueError):
+        desktop_session.project_workspace("../other-project", True)
+    assert desktop_session.conversation_history([
+        {"role": "user", "content": "Use blue", "attachments": [{"path": "/private"}]},
+        {"role": "tool", "content": "internal result"},
+        {"role": "assistant", "content": "error", "_error": True},
+    ]) == [{"role": "user", "content": "Use blue"}]
+    found = [
+        {"provider": "ollama", "base_url": "http://127.0.0.1:11434/v1", "models": ["gemma3:4b", "qwen:7b"]},
+        {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1", "models": ["gemma3:4b"]},
+    ]
+    resolve = local_runtimes.resolve_desktop_route
+    assert resolve("gemma3:4b", "custom:lm-studio", found=found) == (
+        "gemma3:4b", "custom:lmstudio", "http://127.0.0.1:1234/v1",
+    )
+    assert resolve("qwen:7b", "custom:lmstudio", found=found) is None
+
+
+def test_xlsx_formula_without_cached_value_is_readable(tmp_path):
+    from api.desktop_document_readers import _read_xlsx
+
+    sheet = tmp_path / "formula.xlsx"
+    with ZipFile(sheet, "w") as archive:
+        archive.writestr("xl/workbook.xml", '<workbook><sheet name="Totals" sheetId="1"/></workbook>')
+        archive.writestr("xl/worksheets/sheet1.xml", '<worksheet><row><c r="B1"><f>3+4</f></c></row></worksheet>')
+    assert _read_xlsx(sheet) == "--- sheet: Totals ---\n,=3+4"
+
+
+def test_pdf_fallback_decodes_octal_escapes_and_escaped_parentheses():
+    from api.desktop_document_readers import _pdf_text_from_streams
+
+    assert _pdf_text_from_streams(br"stream" + b"\n" + br"BT (Caf\351 \050HQ\051) Tj ET endstream") == "Café (HQ)"
+
+
+def test_jpeg_with_only_marker_bytes_is_rejected():
+    from api.streaming import _desktop_image_complete
+
+    assert not _desktop_image_complete(b"\xff\xd8\xff\xe0\xff\xd9", "image/jpeg")
+
+
+def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch):
+    from queue import Queue
+    from api import local_runtimes, models, streaming
+    from api.config import SESSION_AGENT_CACHE
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(models, "SESSION_INDEX_FILE", tmp_path / "_index.json")
+    monkeypatch.setattr(streaming, "SESSION_DIR", tmp_path)
+    monkeypatch.setattr(local_runtimes, "detect", lambda: [{
+        "provider": "ollama", "base_url": "http://127.0.0.1:11434/v1", "models": ["coding:7b"],
+    }])
+    monkeypatch.setattr(local_runtimes, "verified_desktop_model", lambda *_: True)
+    monkeypatch.setattr(streaming, "_build_session_db_for_stream", lambda *_: None)
+    monkeypatch.setattr("api.config._resolve_cli_toolsets", lambda *_: [])
+    monkeypatch.setattr("api.config.get_config_for_profile_home", lambda *_: {})
+    session = models.Session(session_id="desktop-round5", model="coding:7b",
+                             model_provider="custom:ollama", workspace=str(tmp_path))
+    stream_id = "desktop-round5-stream"
+    prompt = "Build a small website with a blue heading"
+    session.active_stream_id = stream_id
+    session.pending_user_message = prompt
+    session.pending_started_at = 123.0
+    session.save()
+    q = Queue()
+    monkeypatch.setitem(streaming.STREAMS, stream_id, q)
+    monkeypatch.setattr(streaming, "get_session", lambda _: session)
+    used = []
+
+    class StubAgent:
+        def __init__(self, tool_start_callback=None, **kwargs):
+            self.kwargs = kwargs
+            self.model = kwargs["model"]
+            self.session_id = kwargs["session_id"]
+            self.tool_start_callback = tool_start_callback
+            self.context_compressor = None
+            self._last_error = None
+
+        def run_conversation(self, **kwargs):
+            used.append(self.model)
+            messages = [{"role": "user", "content": prompt, "timestamp": 123.0}]
+            if self.model == "coding:7b":
+                for n in range(3):
+                    self.tool_start_callback(f"tool-{n}", "read_file", {"path": "index.html"})
+                return {"messages": messages, "interrupted": True}
+            raw = json.dumps({"model": self.model, "messages": messages}).encode()
+            with urlopen(Request(
+                self.kwargs["base_url"] + "/chat/completions", data=raw,
+                headers={"Authorization": "Bearer " + self.kwargs["api_key"]},
+            ), timeout=2) as response:
+                answer = json.load(response)["choices"][0]["message"]
+            messages.append(answer)
+            return {"messages": messages, "completed": True, "final_response": answer["content"]}
+
+        def interrupt(self, _message):
+            pass
+
+    monkeypatch.setattr(streaming, "_get_ai_agent", lambda: StubAgent)
+    with accounts_stub([(200, {"to": "gpt-6-luna", "rung": "fast"})]) as (origin, calls):
+        try:
+            streaming._run_agent_streaming(
+                session.session_id, prompt, session.model, session.workspace, stream_id,
+                model_provider=session.model_provider, desktop_help=make_help(monkeypatch, origin),
+            )
+        finally:
+            SESSION_AGENT_CACHE.pop(session.session_id, None)
+    assert used == ["coding:7b", "fast"]
+    assert calls[0][2]["outcome"] == "tool_error"
+    persisted = json.loads((tmp_path / f"{session.session_id}.json").read_text())
+    assert persisted["model"] == "coding:7b"
+    assert persisted["model_provider"] == "custom:ollama"
+    assert persisted["estimated_cost"] == pytest.approx(0.0125)
+    assert [m["content"] for m in persisted["messages"] if m["role"] == "user"] == [prompt]
+    assert persisted["messages"][-1]["paid_help_model"] == "Fast"
+    assert "taking over" in persisted["messages"][-1]["escalation_notes"][0]

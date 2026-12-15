@@ -35,6 +35,7 @@ this off.
 from __future__ import annotations
 
 import logging
+import json
 import os
 import shutil
 import threading
@@ -164,7 +165,7 @@ def detect() -> list[dict]:
         models = [m for m in entry.get("models") or [] if m and not cannot_chat(m)]
         if not models:
             continue
-        origin = str(entry.get("base_url") or "").rstrip("/")
+        origin = str(entry.get("base_url") or "").rstrip("/").removesuffix("/v1")
         if not _is_loopback(origin):
             # A runtime configured on another machine is not "the models on
             # this computer" and is never registered as such.
@@ -179,6 +180,65 @@ def detect() -> list[dict]:
             "pick": select_model(models, loaded=loaded),
         })
     return found
+
+
+def resolve_desktop_route(model, provider=None, *, preferred_url=None, found=None):
+    """Resolve an installed tag as a whole and keep its runtime identity."""
+    from api.amelia_bots import runs_elsewhere
+
+    name = str(model or "").strip().removeprefix("local:")
+    hint = str(provider or "").strip().lower()
+    if name.startswith("@") and ":" in name:
+        prefix, name = name[1:].split(":", 1)
+        if prefix == "custom" and ":" in name:
+            custom_runtime, name = name.split(":", 1)
+            prefix = f"custom:{custom_runtime}"
+        hint = prefix.lower()
+    hint = hint.removeprefix("custom:").replace("-", "")
+    if hint == "llamacpp":
+        hint = "mlx"
+    if hint in {"", "auto", "default", "custom", "local"}:
+        hint = None
+    if not name or runs_elsewhere(name):
+        return None
+    options = [
+        runtime for runtime in (detect() if found is None else found)
+        if (not hint or runtime["provider"] == hint)
+        and name in runtime["models"]
+        and _is_loopback(runtime["base_url"])
+    ]
+    if not options:
+        return None
+    preferred = str(preferred_url or "").rstrip("/")
+    runtime = next((option for option in options if option["base_url"] == preferred), options[0])
+    return name, f'custom:{runtime["provider"]}', runtime["base_url"]
+
+
+def desktop_vision_model(route):
+    """Read the installed model's declared capability at its own local runtime."""
+    from urllib.request import Request
+    from api.amelia_bots import _local_model_opener
+
+    name, provider, base = route
+    if not _is_loopback(base):
+        return False
+    declared = {name.strip() for name in os.environ.get("AMELIA_VISION_MODELS", "").split(",")}
+    if name in declared:
+        return True
+    if provider != "custom:ollama":
+        return False
+    req = Request(
+        base.removesuffix("/v1") + "/api/show",
+        data=json.dumps({"model": name}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with _local_model_opener.open(req, timeout=2) as response:
+            info = json.loads(response.read(2_000_000))
+        caps = info.get("capabilities")
+        return isinstance(caps, list) and "vision" in caps and "completion" in caps
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def verified_desktop_model(provider: str, base_url: str, model: str) -> bool:

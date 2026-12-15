@@ -758,11 +758,20 @@ def _configured_base_url(provider_id: str) -> str | None:
         return None
 
 
+class _NoRuntimeRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_local_model_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRuntimeRedirect())
+
+
 def _probe_openai_compat(base_url: str, timeout: float = 2.5) -> list[str] | None:
     """Return the model id list if base_url answers GET /v1/models, else None."""
     try:
         req = urllib.request.Request(base_url.rstrip("/") + "/v1/models")
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        opener = _local_model_opener.open if os.environ.get("AMELIA_DESKTOP") == "1" else urllib.request.urlopen
+        with opener(req, timeout=timeout) as resp:
             data = json.loads(resp.read())
         ids = [
             m.get("id") for m in (data.get("data") or [])
@@ -882,6 +891,8 @@ def cannot_chat(name: str) -> bool:
     cannot do the job."""
     if not name:
         return True
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        return "embed" in name.lower() or "rerank" in name.lower()
     return bool(_CANNOT_CHAT_RE.search(name))
 
 
@@ -1014,8 +1025,26 @@ def choose_model_endpoint(posture: str, model_hint: str | None) -> dict:
     model at all: private posture stays local-only and gets
     ``no_local_model``; every other posture still tries the user's own key.
     """
-    local = discover_local_models()
     override = model_hint or get_chosen_model_override()
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        from api.local_runtimes import best_pick, detect, resolve_desktop_route
+
+        found = detect()
+        if override:
+            route = resolve_desktop_route(override, found=found)
+            if route:
+                name, runtime, base = route
+                return {"provider": runtime.removeprefix("custom:"), "base_url": base.removesuffix("/v1"),
+                        "model": name, "api_key": None}
+        else:
+            chosen = best_pick(found)
+            if chosen:
+                runtime, name = chosen
+                return {"provider": runtime["provider"], "base_url": runtime["base_url"].removesuffix("/v1"),
+                        "model": name, "api_key": None}
+        raise NoLocalModelError("Choose an installed chat model or download a recommended model on this computer.")
+
+    local = discover_local_models()
     saw_only_cannot_chat = False
     for provider_entry in local:
         candidates = provider_entry["models"]
@@ -1035,9 +1064,6 @@ def choose_model_endpoint(posture: str, model_hint: str | None) -> dict:
 
     if posture == "private":
         raise NoLocalModelError("no local model reachable and posture is private")
-
-    if os.environ.get("AMELIA_DESKTOP") == "1":
-        raise NoLocalModelError("Choose an installed chat model or download a recommended model on this computer.")
 
     own_key = _own_api_key()
     if own_key:

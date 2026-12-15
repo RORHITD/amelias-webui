@@ -1,0 +1,318 @@
+"""Turn-scoped access to Amelia's metered relay for the desktop worker."""
+
+from contextlib import contextmanager
+from functools import partial
+import hmac
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+from pathlib import Path
+import secrets
+import threading
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from api.amelia_escalation import (
+    PAYER_HEADER,
+    classify_result,
+    climb_message,
+    continuation_prompt,
+    fallback_entries,
+    ladder,
+    next_rung,
+    policy_from_headers,
+    rung_label,
+    takeover_message,
+)
+
+_MAX_BODY = 2_000_000
+_OUTCOMES = {
+    "tool_errors": "tool_error", "loop": "tool_error", "out_of_steps": "truncated",
+    "context": "too_long", "refused": "refused", "timeout": "timeout",
+    "empty": "empty", "unreachable": "unreachable", "unfinished": "error",
+}
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _machine_token():
+    try:
+        token = json.loads((Path.home() / ".amelia" / "machine.json").read_text())["token"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return token if isinstance(token, str) else ""
+
+
+def _api_origin():
+    origin = os.getenv("AMELIA_API", "https://api.ameliasagent.com").rstrip("/")
+    try:
+        url = urlsplit(origin)
+        if (url.scheme == "https" or (
+            url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
+        )) and url.hostname and not (url.username or url.password or url.path or url.query or url.fragment):
+            return origin
+    except ValueError:
+        pass
+    return ""
+
+
+def request_paid_help(headers, body):
+    """Accept policy only from the machine connector and verify payer at the API."""
+    from hashlib import sha256
+
+    policy = policy_from_headers(headers)
+    if not policy.escalation_allowed:
+        return None
+    machine_token = _machine_token()
+    proof = headers.get("x-amelia-connector", "")
+    if not machine_token or not hmac.compare_digest(
+        str(proof).encode(), sha256(("amelia-connector:" + machine_token).encode()).hexdigest().encode()
+    ):
+        return None
+    origin = _api_origin()
+    if not origin:
+        return None
+    consented = body.get("turn_model")
+    if not isinstance(consented, str) or len(consented) > 120:
+        consented = None
+    return PaidHelp(policy, machine_token, origin, consented)
+
+
+def _openai_stream(answer):
+    """The accounts relay returns one JSON object. Adapt it for streaming clients."""
+    base = {key: answer[key] for key in ("id", "created", "model") if key in answer}
+    base["object"] = "chat.completion.chunk"
+    chunks = []
+    for choice in answer.get("choices", []):
+        delta = dict(choice.get("message") or {})
+        if "tool_calls" in delta:
+            delta["tool_calls"] = [
+                {**call, "index": index} for index, call in enumerate(delta["tool_calls"] or [])
+            ]
+        index = choice.get("index", 0)
+        chunks.append({**base, "choices": [{"index": index, "delta": delta, "finish_reason": None}]})
+        chunks.append({**base, "choices": [{
+            "index": index, "delta": {}, "finish_reason": choice.get("finish_reason") or "stop",
+        }]})
+    if isinstance(answer.get("usage"), dict):
+        chunks.append({**base, "choices": [], "usage": answer["usage"]})
+    return "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks).encode() + b"data: [DONE]\n\n"
+
+
+class PaidHelp:
+    def __init__(self, policy, machine_token, origin, consented=None):
+        self.policy = policy
+        self._token = machine_token
+        self._origin = origin
+        self._consented = consented
+        self._opener = build_opener(ProxyHandler({}), _NoRedirect())
+        self.billed_cents = 0.0
+        self.notes = []
+        self.attempted = False
+        self.receipt_incomplete = False
+        self.denied = False
+        self.rung = None
+        self._slug = None
+
+    def _post(self, endpoint, body, timeout):
+        raw = json.dumps(body, ensure_ascii=False).encode()
+        if len(raw) > _MAX_BODY:
+            return 413, {"error": "This message is too large for paid help. Try smaller files."}
+        request = Request(
+            self._origin + endpoint, data=raw,
+            headers={"Content-Type": "application/json", PAYER_HEADER: self.policy.payer,
+                     "X-Machine-Token": self._token},
+        )
+        try:
+            with self._opener.open(request, timeout=timeout) as response:
+                content = response.read(8_000_001)
+                answer = json.loads(content) if len(content) <= 8_000_000 else None
+                return response.status, answer if isinstance(answer, dict) else {}
+        except HTTPError as exc:
+            try:
+                answer = json.loads(exc.read(65_536))
+            except (OSError, ValueError):
+                answer = None
+            return exc.code, answer if isinstance(answer, dict) else {}
+        except (OSError, ValueError):
+            return 502, {}
+
+    def choose(self, local_model, task, reason, cancelled):
+        """The accounts API decides the first rung and authorizes each climb."""
+        if cancelled.is_set() or self.denied or (self.rung and not next_rung(self.policy, self.rung)):
+            return None
+        status, answer = self._post("/v1/machines/next-model", {
+            "token": self._token, "model": self._slug or ("local:" + local_model),
+            "outcome": _OUTCOMES.get(reason, "error"), "task": task[:4000],
+            "startedLocal": True, "consented": self._consented,
+        }, 12)
+        if cancelled.is_set():
+            return None
+        rung, slug = answer.get("rung"), answer.get("to")
+        allowed = dict(ladder(self.policy))
+        if status != 200 or not isinstance(rung, str) or rung not in allowed or not isinstance(slug, str) or not slug:
+            note = answer.get("ask") or answer.get("reason")
+            if isinstance(note, str) and note:
+                self.notes.append(note[:500])
+            return None
+        if self.rung and (rung, allowed[rung]) != next_rung(self.policy, self.rung):
+            return None
+        previous = rung_label(self.rung)
+        self.rung, self._slug = rung, slug
+        return climb_message(previous, allowed[rung]) if previous else takeover_message(allowed[rung], reason)
+
+    def receipt(self):
+        if not self.notes and not self.attempted:
+            return {}
+        return {
+            "escalation_notes": list(self.notes),
+            "paid_help_model": rung_label(self.rung) if self.billed_cents else None,
+            "paid_help_cents": self.billed_cents,
+            "paid_help_receipt_pending": self.receipt_incomplete,
+        }
+
+    @contextmanager
+    def engine_route(self, cancelled, session_id, project_id, note, announce):
+        """Expose only the authorized rung on an ephemeral, authenticated loopback port."""
+        relay = self
+        route_key, secret = secrets.token_urlsafe(24), secrets.token_urlsafe(24)
+        rung = self.rung
+        charge_lock = threading.Lock()
+        closed = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                if (
+                    self.path != f"/api/amelia/relay/{route_key}/v1/chat/completions"
+                    or not hmac.compare_digest(
+                        self.headers.get("Authorization", "").encode(), f"Bearer {secret}".encode()
+                    )
+                ):
+                    self.send_error(404)
+                    return
+                try:
+                    self.connection.settimeout(10)
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= _MAX_BODY:
+                        self.send_error(413)
+                        return
+                    body = json.loads(self.rfile.read(length))
+                except (OSError, ValueError):
+                    self.send_error(400)
+                    return
+                if not isinstance(body, dict) or body.get("model") != rung:
+                    self.send_error(400)
+                    return
+                with charge_lock:
+                    if closed.is_set() or cancelled.is_set() or relay.denied or relay.rung != rung:
+                        self.send_error(409)
+                        return
+                    relay.attempted = True
+                    stream = body.pop("stream", False) is True
+                    body.update(session=session_id, project=project_id)
+                    status, answer = relay._post("/v1/machines/model", body, 185)
+                    content_type = "application/json"
+                    if status == 200:
+                        receipt = answer.get("_amelia")
+                        amount = receipt.get("billedCents") if isinstance(receipt, dict) else None
+                        if isinstance(amount, (int, float)) and math.isfinite(amount) and amount >= 0:
+                            relay.billed_cents += amount
+                        else:
+                            relay.receipt_incomplete = True
+                        if note not in relay.notes:
+                            relay.notes.append(note)
+                            announce(note)
+                        if stream:
+                            data = _openai_stream(answer)
+                            content_type = "text/event-stream"
+                        else:
+                            data = json.dumps(answer).encode()
+                    else:
+                        # An uncertain response may already have been billed.
+                        relay.denied = True
+                        relay.receipt_incomplete |= status >= 500
+                        denial = answer.get("error")
+                        if isinstance(denial, str) and denial:
+                            relay.notes.append(denial[:500])
+                        data = json.dumps({"error": {"message": "Paid help could not continue."}}).encode()
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(data)
+                    except OSError:
+                        pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        try:
+            route = next(entry for entry in fallback_entries(
+                self.policy, f"http://127.0.0.1:{server.server_port}", route_key,
+            ) if entry["model"] == rung)
+            route["api_key"] = secret
+            thread.start()
+            try:
+                yield route
+            finally:
+                closed.set()
+                server.shutdown()
+                thread.join()
+        finally:
+            server.server_close()
+
+
+def run_with_paid_help(help_turn, cancelled, local_model, task, session_id, project_id,
+                       *, run_local, run_paid, notice, looped, tool_limit, has_reply):
+    """Run the local model and resume the same task only on authorized rungs."""
+    if cancelled.is_set():
+        return {"interrupted": True}
+    failure = None
+
+    def run(call):
+        nonlocal failure
+        failure = None
+        try:
+            result = call()
+        except Exception as exc:
+            kind = type(exc).__name__
+            if isinstance(exc, TimeoutError) or kind == "APITimeoutError":
+                reason = "timeout"
+            elif isinstance(exc, ConnectionError) or kind == "APIConnectionError":
+                reason = "unreachable"
+            else:
+                raise
+            failure = exc
+            return {"completed": False, "error": str(exc)}, reason
+        if looped():
+            return result, "loop"
+        if isinstance(result, dict) and not result.get("interrupted") and not result.get("cancelled"):
+            if tool_limit(result):
+                return result, "out_of_steps"
+            why = classify_result(result)
+            if why:
+                return result, why
+            if not str(result.get("final_response") or "").strip() and not has_reply(result):
+                return result, "empty"
+        return result, None
+
+    result, reason = run(run_local)
+    while reason and not cancelled.is_set():
+        note = help_turn.choose(local_model, task, reason, cancelled)
+        if not note or cancelled.is_set():
+            break
+        with help_turn.engine_route(cancelled, session_id, project_id, note, notice) as route:
+            if cancelled.is_set():
+                break
+            result, reason = run(partial(run_paid, route, continuation_prompt(reason)))
+    if failure is not None and not cancelled.is_set() and not help_turn.notes:
+        raise failure
+    return result

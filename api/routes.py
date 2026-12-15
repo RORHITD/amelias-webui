@@ -12643,6 +12643,9 @@ def _handle_health(handler, parsed):
         "uptime_seconds": round(time.time() - SERVER_START_TIME, 1),
         "accept_loop": _accept_loop_health(handler),
     }
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        payload["amelia_desktop"] = 1
+        payload["desktop_revision"] = os.environ.get("AMELIA_DESKTOP_BUNDLE_REVISION", "")
     if "oldest_run_age_seconds" in run_check:
         payload["oldest_run_age_seconds"] = run_check["oldest_run_age_seconds"]
     if "idle_seconds_since_last_run" in run_check:
@@ -15549,14 +15552,29 @@ def handle_post(handler, parsed) -> bool:
         )
 
     if parsed.path == "/api/session/new":
+        desktop = os.environ.get("AMELIA_DESKTOP") == "1"
+        desktop_project = desktop and body.get("desktop_project") is True
+        desktop_history = []
+        if desktop:
+            from api.desktop_session import conversation_history
+            desktop_history = conversation_history(body.get("messages"))
+            if body.get("messages") and not desktop_history:
+                return bad(handler, "This computer could not restore the conversation. Try again.")
         workspace_prev_session_id = body.get("prev_session_id")
         if workspace_prev_session_id and not _session_id_visible_to_request_profile(
             handler, workspace_prev_session_id, emit_error=False
         ):
             workspace_prev_session_id = None
         try:
-            workspace = _resolve_new_session_workspace(body, workspace_prev_session_id)
-        except (TypeError, ValueError) as e:
+            if desktop_project:
+                from api.desktop_session import project_workspace
+                workspace = project_workspace(
+                    body.get("project_id"), body.get("desktop_create_project") is True,
+                    getattr(handler, "headers", {}).get("X-Amelia-Workspace"),
+                )
+            else:
+                workspace = _resolve_new_session_workspace(body, workspace_prev_session_id)
+        except (OSError, TypeError, ValueError) as e:
             return bad(handler, str(e))
         worktree_info = None
         worktree_skipped = None
@@ -15673,6 +15691,9 @@ def handle_post(handler, parsed) -> bool:
             worktree_info=worktree_info,
             enabled_toolsets=enabled_toolsets,
         )
+        if desktop_history:
+            s.messages = desktop_history
+            s.save()
         if worktree_info:
             publish_session_list_changed(
                 "session_new",
@@ -15682,6 +15703,8 @@ def handle_post(handler, parsed) -> bool:
         payload = {
             "session": public_session_projection(s.compact() | {"messages": s.messages})
         }
+        if desktop_history:
+            payload["seeded"] = len(desktop_history)
         if worktree_skipped:
             # Config-default worktree was skipped (non-git workspace); tell the
             # client the session is plain so the UI doesn't assume isolation.
@@ -15795,6 +15818,21 @@ def handle_post(handler, parsed) -> bool:
             provider = body.get("provider") if isinstance(body, dict) else None
             if str(provider or "").strip().lower() == "auto":
                 provider = None
+            if os.environ.get("AMELIA_DESKTOP") == "1":
+                from api.local_runtimes import resolve_desktop_route
+
+                config_model = get_config_snapshot().get("model") or {}
+                route = resolve_desktop_route(
+                    body.get("model"), provider,
+                    preferred_url=config_model.get("base_url") if isinstance(config_model, dict) else None,
+                )
+                if route is None:
+                    return bad(handler, "Choose a model installed on this computer and try again.")
+                name, runtime, base = route
+                selected = set_hermes_default_model(
+                    name, advanced={"api_key_clear": True}, verified_route=(name, "custom", base),
+                )
+                return j(handler, {**selected, "default_model": name, "model_provider": runtime})
             return j(handler, set_hermes_default_model(body.get("model"), provider=provider, advanced=advanced))
         except ValueError as e:
             return bad(handler, str(e))
@@ -23427,6 +23465,7 @@ def _start_chat_stream_for_session(
     moa_config=None,
     external_runtime_owned: bool | None = None,
     regeneration=None,
+    desktop_help=None,
 ):
     """Persist pending state, register an SSE channel, and start an agent turn."""
     if external_runtime_owned is None:
@@ -23574,6 +23613,8 @@ def _start_chat_stream_for_session(
     diag.stage("worker_thread_start") if diag else None
     worker_target = _run_gateway_chat_streaming if backend_is_gateway else _run_agent_streaming
     worker_kwargs = {"model_provider": model_provider, "goal_related": goal_related}
+    if desktop_help is not None and not backend_is_gateway:
+        worker_kwargs["desktop_help"] = desktop_help
     if moa_config and not backend_is_gateway:
         worker_kwargs["moa_config"] = moa_config
     if backend_is_gateway:
@@ -23679,6 +23720,7 @@ def _start_run(
     moa_config=None,
     gateway_chat_enabled: bool | None = None,
     regeneration=None,
+    desktop_help=None,
 ):
     """Shared start-run helper for /api/chat/start and start_session_turn.
 
@@ -23711,6 +23753,7 @@ def _start_run(
     ):
         return {"error": "Choose a model on this computer and try again.", "_status": 409}
 
+    help_kwargs = {"desktop_help": desktop_help} if desktop_help is not None else {}
     if runtime_adapter_enabled() or runtime_adapter_runner_enabled():
         if regeneration is not None and runtime_adapter_runner_enabled():
             return {"error": "Regeneration is not supported by the runner backend.", "code": "unsupported_regeneration_backend", "_status": 409}
@@ -23728,6 +23771,7 @@ def _start_run(
                 moa_config=moa_config,
                 external_runtime_owned=gateway_chat_enabled,
                 regeneration=regeneration,
+                **help_kwargs,
             )
 
         def _legacy_adapter_factory():
@@ -23770,6 +23814,7 @@ def _start_run(
         moa_config=moa_config,
         external_runtime_owned=gateway_chat_enabled,
         regeneration=regeneration,
+        **help_kwargs,
     )
 
 
@@ -24582,7 +24627,14 @@ def _handle_chat_start(handler, body, diag=None):
         except ValueError as e:
             return bad(handler, str(e))
         if os.environ.get("AMELIA_DESKTOP") == "1" and attachments:
+            from api.streaming import _desktop_attachment_image_mime
             from api.upload import _attachment_root, _session_attachment_dir
+
+            images = sum(bool(_desktop_attachment_image_mime(
+                attachment, Path(attachment.get("path") or "")
+            )) for attachment in attachments)
+            if images > 4 or len(attachments) - images > 3:
+                return bad(handler, "Attach up to four photos and three files in one message.")
             try:
                 attachment_root = _attachment_root()
                 inbox = _session_attachment_dir(s.session_id, root=attachment_root)
@@ -24624,14 +24676,33 @@ def _handle_chat_start(handler, body, diag=None):
             except RuntimeError as e:
                 return bad(handler, str(e), 503)
         diag.stage("resolve_model_provider") if diag else None
-        model, model_provider, normalized_model = _resolve_compatible_session_model_state(
-            requested_model,
-            requested_provider,
-            profile_provider=_pp_provider,
-            profile_default_model=_pp_default,
-            profile_config=_pp_cfg,
-            explicit_model_pick=explicit_model_pick,
-        )
+        desktop_turn = os.environ.get("AMELIA_DESKTOP") == "1"
+        if desktop_turn:
+            from api.local_runtimes import best_pick, detect, resolve_desktop_route
+
+            config_model = (_pp_cfg or {}).get("model") or {}
+            preferred = config_model.get("base_url") if isinstance(config_model, dict) else None
+            found = detect()
+            hint = requested_provider if not body.get("model") or "model_provider" in body else None
+            selected = resolve_desktop_route(requested_model, hint, preferred_url=preferred, found=found)
+            if selected is None and not body.get("model") and not str(hint or "").startswith("custom:"):
+                default = best_pick(found)
+                if default:
+                    runtime, name = default
+                    selected = resolve_desktop_route(name, runtime["provider"], found=found)
+            if selected is None:
+                return bad(handler, "Choose a model installed on this computer and try again.")
+            model, model_provider, _base = selected
+            normalized_model = True
+        else:
+            model, model_provider, normalized_model = _resolve_compatible_session_model_state(
+                requested_model,
+                requested_provider,
+                profile_provider=_pp_provider,
+                profile_default_model=_pp_default,
+                profile_config=_pp_cfg,
+                explicit_model_pick=explicit_model_pick,
+            )
         # #5979: record a SIGNATURE of the deliberately-picked model+provider so
         # the streaming resolver can preserve a custom-proxy vendor namespace on a
         # cold catalog — but ONLY while the routing context still matches. On a
@@ -24646,20 +24717,21 @@ def _handle_chat_start(handler, body, diag=None):
                 s.model_explicit_pick_signature = _mk_sig(model, model_provider)
         except Exception:
             pass
-        catalog_profile_provider = _pp_provider
-        if catalog_profile_provider is None and isinstance(_pp_cfg, dict):
-            profile_model_config = _pp_cfg.get("model") or {}
-            if isinstance(profile_model_config, dict):
-                catalog_profile_provider = profile_model_config.get("provider")
-        model_provider = _repair_foreign_session_model_provider(
-            s,
-            requested_model=requested_model,
-            requested_provider=requested_provider,
-            resolved_model=model,
-            resolved_provider=model_provider,
-            explicit_model_pick=explicit_model_pick,
-            profile_provider=catalog_profile_provider,
-        )
+        if not desktop_turn:
+            catalog_profile_provider = _pp_provider
+            if catalog_profile_provider is None and isinstance(_pp_cfg, dict):
+                profile_model_config = _pp_cfg.get("model") or {}
+                if isinstance(profile_model_config, dict):
+                    catalog_profile_provider = profile_model_config.get("provider")
+            model_provider = _repair_foreign_session_model_provider(
+                s,
+                requested_model=requested_model,
+                requested_provider=requested_provider,
+                resolved_model=model,
+                resolved_provider=model_provider,
+                explicit_model_pick=explicit_model_pick,
+                profile_provider=catalog_profile_provider,
+            )
         if model_provider == "moa" and gateway_chat_enabled:
             from api.config import get_effective_default_model
 
@@ -24704,6 +24776,11 @@ def _handle_chat_start(handler, body, diag=None):
         }
         if not gateway_chat_enabled and moa_config is not None:
             start_run_kwargs["moa_config"] = moa_config
+        if os.environ.get("AMELIA_DESKTOP") == "1" and not gateway_chat_enabled and moa_config is None:
+            from api.desktop_paid_help import request_paid_help
+            paid_help = request_paid_help(getattr(handler, "headers", None), body)
+            if paid_help is not None:
+                start_run_kwargs["desktop_help"] = paid_help
         recovery_cleared_for_start = None
         def _restore_cleared_recovery():
             if recovery_cleared_for_start is None:

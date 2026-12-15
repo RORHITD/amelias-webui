@@ -154,17 +154,22 @@ def _read_xlsx(p) -> str:
                         continue
                     kind = c.get("t")
                     val = ""
+                    formula = ""
                     for child in c:
                         tag = child.tag.split("}")[-1]
                         if tag == "v":
                             val = child.text or ""
                         elif tag == "is":
                             val = _xml_text(child)
+                        elif tag == "f":
+                            formula = child.text or ""
                     if kind == "s":
                         try:
                             val = shared[int(val)]
                         except (ValueError, IndexError):
                             pass
+                    if not val and formula:
+                        val = "=" + formula
                     ref = c.get("r", "")
                     letters = "".join(ch for ch in ref if "A" <= ch <= "Z")
                     column = 0
@@ -183,6 +188,20 @@ def _read_xlsx(p) -> str:
                     csv.writer(line).writerow(cells)
                     out.append(line.getvalue()[:-2])
     return "\n".join(out)
+
+
+def _unescape_pdf_literal(content: bytes) -> bytes:
+    escapes = {b"n": b"\n", b"r": b"\r", b"t": b"\t", b"b": b"\b", b"f": b"\f"}
+
+    def unescape(match):
+        value = match.group(1)
+        if value.startswith((b"\n", b"\r")):
+            return b""
+        if value[:1] in b"01234567":
+            return bytes([int(value, 8) & 255])
+        return escapes.get(value, value)
+
+    return re.sub(rb"\\([0-7]{1,3}|\r\n|[\s\S])", unescape, content)
 
 
 def _pdf_text_from_streams(raw: bytes) -> str:
@@ -213,7 +232,7 @@ def _pdf_text_from_streams(raw: bytes) -> str:
             raise OverflowError()
         if b"Tj" not in chunk and b"TJ" not in chunk:
             continue
-        token = rb"\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]*>"
+        token = rb"\((?:\\[\s\S]|[^\\()])*\)|<[0-9a-fA-F\s]*>"
         for t in re.finditer(rb"(?:" + token + rb")\s*Tj|\[[^\[\]]*\]\s*TJ", chunk):
             words = []
             for word in re.findall(token, t.group(0)):
@@ -223,10 +242,12 @@ def _pdf_text_from_streams(raw: bytes) -> str:
                     digits += b"0" if len(digits) % 2 else b""
                     words.append(bytes.fromhex(digits.decode("ascii")))
                 else:
-                    words.append(content.replace(b"\\(", b"(").replace(b"\\)", b")")
-                                 .replace(b"\\\\", b"\\"))
+                    words.append(_unescape_pdf_literal(content))
             line = b"".join(words)
-            txt = line.decode("utf-8", errors="replace").strip()
+            try:
+                txt = line.decode("utf-16" if line.startswith((b"\xfe\xff", b"\xff\xfe")) else "utf-8").strip()
+            except UnicodeDecodeError:
+                txt = line.decode("cp1252", errors="replace").strip()
             if txt:
                 out.append(txt)
     return "\n".join(out)
