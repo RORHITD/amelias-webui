@@ -6,10 +6,11 @@ import pytest
 import bootstrap
 
 
+@pytest.mark.parametrize("destination", ["implicit", "home", "install_dir", "redirected"])
 @pytest.mark.parametrize("managed", [False, True])
 @pytest.mark.parametrize("allow_install", [False, True])
 def test_old_engine_repair_requires_a_managed_checkout_and_install_permission(
-    monkeypatch, tmp_path, managed, allow_install
+    monkeypatch, tmp_path, managed, allow_install, destination
 ):
     home = tmp_path / "home"
     agent = home / ".hermes" / "hermes-agent"
@@ -18,6 +19,12 @@ def test_old_engine_repair_requires_a_managed_checkout_and_install_permission(
     monkeypatch.delenv("HERMES_HOME", raising=False)
     monkeypatch.delenv("HERMES_INSTALL_DIR", raising=False)
     monkeypatch.delenv("INSTALL_DIR", raising=False)
+    if destination == "home":
+        monkeypatch.setenv("HERMES_HOME", str(agent.parent))
+    if destination == "install_dir":
+        monkeypatch.setenv("HERMES_INSTALL_DIR", str(agent))
+    if destination == "redirected":
+        monkeypatch.setenv("HERMES_INSTALL_DIR", str(home / "other-agent"))
     replies = {
         ("remote", "get-url", "origin"): "https://github.com/RORHITD/amelias-agent.git",
         ("rev-parse", "--show-toplevel"): str(agent),
@@ -29,7 +36,7 @@ def test_old_engine_repair_requires_a_managed_checkout_and_install_permission(
     monkeypatch.setattr(bootstrap, "check_engine_is_tested", checker)
     monkeypatch.setattr(bootstrap, "install_hermes_agent", installer)
 
-    if managed and allow_install:
+    if managed and allow_install and destination != "redirected":
         bootstrap.check_or_repair_engine(agent, allow_install=True)
         installer.assert_called_once_with()
         assert checker.call_count == 2

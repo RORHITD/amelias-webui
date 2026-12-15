@@ -394,8 +394,12 @@ def _is_clean_managed_engine(agent_dir: Path | None) -> bool:
     managed = Path.home() / ".hermes" / "hermes-agent"
     if agent_dir is None or agent_dir.absolute() != managed or managed.resolve() != managed:
         return False
-    if os.getenv("HERMES_INSTALL_DIR") or os.getenv("INSTALL_DIR") or os.getenv("HERMES_HOME"):
-        # The repair must target the checkout we just inspected.
+    # The pinned installer uses HERMES_INSTALL_DIR first, then HERMES_HOME.
+    # It resets INSTALL_DIR itself and preserves an existing managed checkout
+    # even when running as root on Linux.
+    install_home = Path(os.getenv("HERMES_HOME") or managed.parent)
+    destination = Path(os.getenv("HERMES_INSTALL_DIR") or install_home / "hermes-agent")
+    if destination.resolve() != managed:
         return False
     try:
         def git(*args):
