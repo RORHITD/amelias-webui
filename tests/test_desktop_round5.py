@@ -265,7 +265,7 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
 
 
 @pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "exhausted_checks", "read_then_instructions", "save_instructions", "local_success", "cargo_rerun", "npm_probe",
-    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "npm_color_rerun", "npm_no_color_rerun", "npm_run_script_rerun", "npm_workspaces_failure", "npm_run_script_failure", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "fast_partial", "fast_partial_status", "project_advice", "unbuilt_claim", "markup_only", "unrelated_chat", "free_with_history", "free_error"])
+    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "npm_color_rerun", "npm_no_color_rerun", "npm_run_script_rerun", "npm_workspaces_failure", "npm_run_script_failure", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "fast_partial", "fast_partial_status", "project_advice", "unbuilt_claim", "markup_only", "unrelated_chat", "free_with_history", "free_error", "free_stop"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
@@ -318,7 +318,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
         prompt = "Explain how I could build the site. Only give instructions. Do not edit files."
     elif attempt in {"unbuilt_claim", "markup_only"}:
         prompt = "Build and test a three-page site"
-    free = attempt in {"free_with_history", "free_error"}
+    free = attempt in {"free_with_history", "free_error", "free_stop"}
     if free:
         session.estimated_cost = 0.125
     session.active_stream_id = stream_id
@@ -392,6 +392,10 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                     reply = replies[attempt]
                     messages.append({"role": "assistant", "content": reply})
                     return {"messages": messages, "completed": True, "final_response": reply}
+                if attempt == "free_stop":
+                    self.stream("Partial local reply.")
+                    assert streaming.cancel_stream(stream_id)
+                    return {"messages": messages, "interrupted": True}
                 if attempt == "free_with_history":
                     reply = "Here is your local reply."
                     messages.append({"role": "assistant", "content": reply})
@@ -500,7 +504,13 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
         for row in persisted["messages"]:
             assert "_desktopRunId" not in row
             assert "paid_help_cents" not in row
-        if attempt == "free_with_history":
+        if attempt in {"free_with_history", "free_stop"}:
+            costs = [payload.get("usage", payload)["estimated_cost"]
+                     for event, payload in q.queue if event == "metering"]
+            assert costs and costs == [0.125] * len(costs)
+        if attempt == "free_stop":
+            assert any(event == "cancel" for event, _ in q.queue)
+        elif attempt == "free_with_history":
             done = next(payload for event, payload in q.queue if event == "done")
             assert done["usage"]["estimated_cost"] is None
         else:

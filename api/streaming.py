@@ -9346,7 +9346,7 @@ def _run_agent_streaming(
             _usage['last_prompt_tokens'] = _live_prompt_estimate_tokens[0]
 
         if _desktop_local_only:
-            _usage["estimated_cost"] = 0
+            _usage["estimated_cost"] = getattr(_session_obj, "estimated_cost", 0) or 0
             if desktop_help is not None:
                 receipt = desktop_help.receipt()
                 already_saved = sum(
@@ -9354,7 +9354,7 @@ def _run_agent_streaming(
                     for message in getattr(_session_obj, "messages", ())
                     if isinstance(message, dict) and message.get("_desktopRunId") == stream_id
                 )
-                _usage["estimated_cost"] = (getattr(_session_obj, "estimated_cost", 0) or 0) + (
+                _usage["estimated_cost"] += (
                     receipt["paid_help_cents"] - already_saved
                 ) / 100
                 _usage["paid_help_receipt_pending"] = receipt["paid_help_receipt_pending"]
@@ -12877,7 +12877,9 @@ def _run_agent_streaming(
                 meter_stats = meter().get_stats(stream_id)
                 meter_stats['session_id'] = session_id
                 if _desktop_local_only:
-                    meter_stats['usage'] = usage if desktop_help else {**usage, 'estimated_cost': 0}
+                    meter_stats['usage'] = usage if desktop_help else {
+                        **usage, 'estimated_cost': s.estimated_cost or 0,
+                    }
                 meter_stats.setdefault('tps_available', False)
                 meter_stats.setdefault('estimated', False)
                 put('metering', meter_stats)
