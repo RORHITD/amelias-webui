@@ -310,3 +310,17 @@ def test_an_env_reference_stays_a_reference_on_disk(stand_in_ollama, own_config,
     text = own_config.read_text()
     assert "${SOME_KEY_FOR_TEST}" in text and "sk-secret-value" not in text
     assert "provider: auto" in text, "a setup with a key keeps its default"
+
+
+def test_a_model_name_with_paths_and_symbols_is_written_as_data(own_config):
+    # 2026-12-14: the API accepts local names with spaces, paths, backslashes
+    # and & ( ) *. Here a name only ever lands in config.yaml through the YAML
+    # dumper, and must come back exactly as it went in.
+    import api.config as cfgmod
+
+    weird = r"C:\models\My Model (Q4) & more*.gguf"
+    new = lr.plan({}, [_rt("lmstudio", [weird], base="http://127.0.0.1:1234/v1")], can_run=False)
+    cfgmod._save_yaml_config_file(own_config, new)
+    back = cfgmod._load_yaml_config_file_raw(own_config)
+    assert back["model"]["default"] == weird
+    assert back["custom_providers"] == [{"name": "LM Studio", "base_url": "http://127.0.0.1:1234/v1"}]
