@@ -3375,7 +3375,7 @@ def _desktop_attachment_text(attachments, session_id, workspace=None):
             with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
                 raw = source.read(desktop_upload_file_limit() + 1)
             if len(raw) > desktop_upload_file_limit():
-                raise ValueError("file is too large")
+                raise OverflowError(f"This file exceeds the {desktop_upload_file_limit():,}-byte attachment limit.")
             suffix = path.suffix.lower()
             if suffix in DOC_SUFFIXES or suffix == ".zip":
                 reader = Path(__file__).with_name("desktop_document_readers.py")
@@ -8840,11 +8840,6 @@ def _desktop_check_key(command, workdir=None):
     except ValueError:
         return None
     directory = (os.path.normpath(workdir or "."),) if isinstance(workdir, (str, type(None))) else (".",)
-    if len(words) >= 4 and words[0] == "cd" and words[2] == "&&":
-        directory = (os.path.normpath(os.path.join(*directory, words[1])),)
-        words = words[3:]
-    if words[:2] in (["python", "-m"], ["python3", "-m"]):
-        words = words[2:]
     if "&&" in words:
         parts = [[]]
         for word in words:
@@ -8852,15 +8847,26 @@ def _desktop_check_key(command, workdir=None):
                 parts.append([])
             else:
                 parts[-1].append(word)
-        keys = tuple(_desktop_check_key(shlex.join(part), directory[0]) for part in parts)
-        checks = tuple(key for key in keys if key)
-        return checks or None
+        checks = []
+        for part in parts:
+            if len(part) == 2 and part[0] == "cd":
+                directory = (os.path.normpath(os.path.join(directory[0], part[1])),)
+            elif key := _desktop_check_key(shlex.join(part), directory[0]):
+                checks.append(key)
+        if len(checks) == 1:
+            return checks[0]
+        return tuple(checks) or None
+    if words[:2] in (["python", "-m"], ["python3", "-m"]):
+        words = words[2:]
     if not words or any(word in {"||", ";", "|", "--version", "-V", "--help", "-h"} for word in words):
         return None
     if words[:1] == ["npx"]:
         words = words[1:]
     if not words:
         return None
+    if words[0] in {"npm", "pnpm", "yarn", "bun"}:
+        while words[1:2] and words[1] in {"--silent", "--quiet", "--verbose", "-q", "-v"}:
+            del words[1]
     if words[0] in {"pytest", "ruff", "mypy", "tsc", "vitest"}:
         pass
     elif words[:2] in (["cargo", "build"], ["cargo", "check"], ["cargo", "test"], ["make", "test"]):
@@ -9292,6 +9298,17 @@ def _run_agent_streaming(
         elif _live_prompt_estimate_tokens[0] > _real_prompt_tokens:
             _usage['last_prompt_tokens'] = _live_prompt_estimate_tokens[0]
 
+        if _desktop_local_only:
+            _usage["estimated_cost"] = getattr(_session_obj, "estimated_cost", 0) or 0
+            if desktop_help is not None:
+                receipt = desktop_help.receipt()
+                already_saved = sum(
+                    message.get("paid_help_cents", 0)
+                    for message in getattr(_session_obj, "messages", ())
+                    if isinstance(message, dict) and message.get("_desktopRunId") == stream_id
+                )
+                _usage["estimated_cost"] += (receipt["paid_help_cents"] - already_saved) / 100
+                _usage["paid_help_receipt_pending"] = receipt["paid_help_receipt_pending"]
         return _usage
 
     # Metering ticker — emits a metering event at 1 Hz while sessions are active.
@@ -11589,8 +11606,11 @@ def _run_agent_streaming(
                     and not _tool_limit_reached
                     and not _last_err
                 )
+                if result.get("_desktop_build_incomplete"):
+                    _terminal_failure = True
                 if (
                     _terminal_failure
+                    and not result.get("_desktop_build_incomplete")
                     and (_soft_partial_terminal_failure or _tool_limit_reached)
                     and _classification['type'] == 'no_response'
                     and not _saved_transcript_lacks_final_answer
@@ -11623,7 +11643,7 @@ def _run_agent_streaming(
                     if result.get("_desktop_build_incomplete"):
                         _err_label = "Build incomplete"
                         _err_type = "desktop_build_incomplete"
-                        _err_str = result["error"]
+                        _err_str = result.get("error") or "The model stopped before finishing the build."
                         _err_hint = "Review the tool results, fix the issue, and retry the build."
                     elif _is_quota:
                         _err_label = _classification['label']
@@ -12781,6 +12801,8 @@ def _run_agent_streaming(
                 # Emit one last metering packet for the live message-header TPS label.
                 meter_stats = meter().get_stats(stream_id)
                 meter_stats['session_id'] = session_id
+                if _desktop_local_only:
+                    meter_stats['usage'] = usage
                 meter_stats.setdefault('tps_available', False)
                 meter_stats.setdefault('estimated', False)
                 put('metering', meter_stats)

@@ -355,7 +355,7 @@ def run_with_paid_help(help_turn, cancelled, local_model, task, session_id, proj
             if tool_limit(result):
                 return result, "out_of_steps"
             why = classify_result(result)
-            if result.get("_desktop_build_incomplete") is True and why != "refused":
+            if result.get("_desktop_build_incomplete") is True and why not in {"refused", "timeout", "tool_errors", "context", "unreachable"}:
                 return result, "build_incomplete"
             if why:
                 return result, why

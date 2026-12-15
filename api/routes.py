@@ -10538,6 +10538,7 @@ def _pre_compression_continuation_session_id(session) -> str | None:
     return _resolve_from_rows(rows)
 
 from api.workspace import (
+    desktop_bound_project_workspace,
     load_workspaces,
     save_workspaces,
     get_last_workspace,
@@ -16202,11 +16203,14 @@ def handle_post(handler, parsed) -> bool:
         old_ws = getattr(s, "workspace", "")
         old_model = getattr(s, "model", None)
         old_provider = getattr(s, "model_provider", None)
-        try:
-            new_ws = str(resolve_trusted_workspace(body.get("workspace", s.workspace)))
-        except ValueError as e:
-            return bad(handler, str(e))
         with _get_session_agent_lock(body["session_id"]):
+            try:
+                requested = body.get("workspace", s.workspace)
+                new_ws = desktop_bound_project_workspace(s, requested)
+                if new_ws is None:
+                    new_ws = str(resolve_trusted_workspace(requested))
+            except ValueError as e:
+                return bad(handler, str(e))
             s.workspace = new_ws
             if "model" in body or "model_provider" in body:
                 model, provider = _session_model_state_from_request(
@@ -18459,6 +18463,9 @@ def _handle_list_dir(handler, parsed):
         if webui_session is None:
             workspace = resolve_trusted_workspace(workspace)
             recovered = False
+        elif (bound := desktop_bound_project_workspace(webui_session)) is not None:
+            workspace = bound
+            recovered = False
         else:
             stored_workspace = workspace
             workspace, recovered = resolve_implicit_workspace_with_recovery(
@@ -18527,6 +18534,8 @@ def _handle_escape_authorize(handler, parsed, body: dict | None = None):
         return bad(handler, "path is required")
     try:
         s = get_session_for_file_ops(sid)
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -18546,6 +18555,8 @@ def _handle_escape_list_dir(handler, parsed):
         return bad(handler, "token is required")
     try:
         s = get_session_for_file_ops(sid)
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     rel_path = qs.get("path", ["."])[0]
@@ -18571,6 +18582,8 @@ def _handle_escape_file_read(handler, parsed):
         return bad(handler, "token is required")
     try:
         s = get_session_for_file_ops(sid)
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     rel = qs.get("path", [""])[0]
@@ -18598,6 +18611,8 @@ def _handle_escape_file_raw(handler, parsed):
         return bad(handler, "token is required")
     try:
         s = get_session_for_file_ops(sid)
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     rel = qs.get("path", [""])[0]
@@ -21257,6 +21272,8 @@ def _handle_folder_download(handler, parsed):
         return bad(handler, "session_id is required")
     try:
         s = get_session_for_file_ops(sid)
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
 
@@ -21343,6 +21360,8 @@ def _handle_file_raw(handler, parsed):
         return bad(handler, "session_id is required")
     try:
         s = get_session_for_file_ops(sid)
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     rel = qs.get("path", [""])[0]
@@ -21383,6 +21402,8 @@ def _handle_file_read(handler, parsed):
         return bad(handler, "session_id is required")
     try:
         s = get_session_for_file_ops(sid)
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     rel = qs.get("path", [""])[0]
@@ -24341,7 +24362,9 @@ def _handle_goal_command(handler, body):
     previous_goal_state = None
     if will_kickoff:
         try:
-            workspace = str(resolve_trusted_workspace(body.get("workspace") or s.workspace))
+            workspace = desktop_bound_project_workspace(s, body.get("workspace")) or str(
+                resolve_trusted_workspace(body.get("workspace") or s.workspace)
+            )
         except ValueError as e:
             return bad(handler, str(e))
         requested_model = body.get("model") or s.model
@@ -24410,7 +24433,9 @@ def _handle_goal_command(handler, body):
     if kickoff_prompt:
         if workspace is None:
             try:
-                workspace = str(resolve_trusted_workspace(body.get("workspace") or s.workspace))
+                workspace = desktop_bound_project_workspace(s, body.get("workspace")) or str(
+                    resolve_trusted_workspace(body.get("workspace") or s.workspace)
+                )
             except ValueError as e:
                 return bad(handler, str(e))
         if model is None:
@@ -24849,25 +24874,10 @@ def _handle_chat_start(handler, body, diag=None):
 
 
 
-def _desktop_bound_project_workspace(session, requested_workspace):
-    if os.environ.get("AMELIA_DESKTOP") != "1" or not getattr(session, "project_id", None):
-        return None
-    saved = getattr(session, "workspace", None)
-    try:
-        if not saved:
-            raise ValueError("Missing project folder")
-        workspace = resolve_trusted_workspace(saved)
-    except ValueError as exc:
-        raise ValueError("This project's folder is unavailable. Reopen the project before continuing.") from exc
-    if requested_workspace and resolve_trusted_workspace(requested_workspace) != workspace:
-        raise ValueError("This conversation belongs to a different folder. Reopen its project to continue.")
-    return str(workspace)
-
-
 def _resolve_chat_workspace_with_recovery(s, requested_workspace) -> str:
     """Recover stale implicit session workspaces without hiding explicit errors."""
     explicit = requested_workspace not in (None, "")
-    bound = _desktop_bound_project_workspace(s, requested_workspace)
+    bound = desktop_bound_project_workspace(s, requested_workspace)
     if bound is not None:
         return bound
     if explicit:
@@ -24889,7 +24899,7 @@ def _resolve_chat_workspace_with_recovery(s, requested_workspace) -> str:
 
 def _resolve_chat_workspace_for_regeneration(s, requested_workspace) -> str:
     """Resolve regeneration's workspace without persisting before start acceptance."""
-    bound = _desktop_bound_project_workspace(s, requested_workspace)
+    bound = desktop_bound_project_workspace(s, requested_workspace)
     if bound is not None:
         return bound
     if requested_workspace not in (None, ""):
@@ -25872,6 +25882,8 @@ def _handle_file_delete(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -25904,6 +25916,8 @@ def _handle_file_save(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -25935,6 +25949,8 @@ def _handle_office_file_save(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -25970,6 +25986,8 @@ def _handle_file_create(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -25997,6 +26015,8 @@ def _handle_file_rename(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -26032,6 +26052,8 @@ def _handle_file_move(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -26130,6 +26152,8 @@ def _handle_create_dir(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -26152,6 +26176,8 @@ def _handle_file_reveal(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -26213,6 +26239,8 @@ def _handle_file_path(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:
@@ -26243,6 +26271,8 @@ def _handle_file_open_vscode(handler, body):
         return bad(handler, str(e))
     try:
         s = get_session_for_file_ops(body["session_id"])
+    except ValueError as exc:
+        return bad(handler, str(exc), 404)
     except KeyError:
         return bad(handler, "Session not found", 404)
     try:

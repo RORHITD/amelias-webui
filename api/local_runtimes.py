@@ -195,10 +195,6 @@ def resolve_desktop_route(model, provider=None, *, preferred_url=None, found=Non
             custom_runtime, name = name.split(":", 1)
             prefix = f"custom:{custom_runtime}"
         hint = prefix.lower()
-    else:
-        prefix = re.match(r"^(ollama|lm-?studio|llamafile|llama\.cpp|llamacpp|vllm|mlx)[:/](.+)$", name, re.I)
-        if prefix:
-            hint, name = prefix[1].lower(), prefix[2]
     hint = hint.removeprefix("custom:").replace("-", "").replace(".", "")
     if hint in {"llamacpp", "llamafile"}:
         hint = "mlx"
@@ -216,6 +212,13 @@ def resolve_desktop_route(model, provider=None, *, preferred_url=None, found=Non
     if exact:
         runtime = next((option for option in exact if option["base_url"] == preferred), exact[0])
         return name, f'custom:{runtime["provider"]}', runtime["base_url"]
+
+    if not hint and not str(model or "").startswith("@"):
+        prefix = re.match(r"^(ollama|lm-?studio|llamafile|llama\.cpp|llamacpp|vllm|mlx)[:/](.+)$", name, re.I)
+        if prefix:
+            return resolve_desktop_route(
+                prefix[2], prefix[1], preferred_url=preferred_url, found=runtimes,
+            )
 
     aliases = [
         (model_id, f'custom:{runtime["provider"]}', runtime["base_url"])

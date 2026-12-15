@@ -331,6 +331,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             self.tool_complete_callback = tool_complete_callback
             self.context_compressor = None
             self._last_error = None
+            self.session_estimated_cost_usd = 0.37
 
         def run_conversation(self, **kwargs):
             used.append(self.model)
@@ -447,6 +448,10 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             )
         finally:
             SESSION_AGENT_CACHE.pop(session.session_id, None)
+    for event, payload in q.queue:
+        if event == "metering":
+            usage = payload.get("usage", payload)
+            assert usage["estimated_cost"] in (0, 0.0125, 0.025)
     if attachments:
         assert calls == []
         if attempt == "explicit_photo":
@@ -483,7 +488,10 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     assert persisted["estimated_cost"] == pytest.approx(0.025 if climbs else 0.0125)
     if fast_refusal:
         assert all(event != "done" for event, _ in q.queue)
-        assert any(event == "apperror" for event, _ in q.queue)
+        errors = [payload for event, payload in q.queue if event == "apperror"]
+        assert len(errors) == 1
+        assert "desktop_build_incomplete" in str(errors[0])
+        assert "KeyError" not in str(errors[0])
         assert persisted["messages"][-1]["paid_help_cents"] == pytest.approx(1.25)
         return
     if exhausted:
@@ -900,6 +908,39 @@ def test_missing_desktop_project_does_not_switch_workspace(monkeypatch, tmp_path
     assert session.workspace == str(tmp_path / "missing")
 
 
+def test_desktop_files_cannot_rebind_a_missing_project(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+    from api import models, routes
+
+    saved = str(tmp_path / "missing")
+    session = SimpleNamespace(project_id="project", workspace=saved, profile=None)
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setattr(routes, "get_session", lambda _: session)
+    monkeypatch.setattr(models, "get_session", lambda *args, **kwargs: session)
+    monkeypatch.setattr(routes, "get_last_workspace", lambda: tmp_path)
+    monkeypatch.setattr(models, "get_last_workspace", lambda: tmp_path)
+    monkeypatch.setattr(routes, "bad", lambda _, message, status: (status, message))
+    response = routes._handle_list_dir(None, urlsplit("/api/list?session_id=project&path=."))
+    assert response[0] == 404
+    assert "Reopen the project" in response[1]
+    with pytest.raises(ValueError, match="Reopen the project"):
+        models.get_session_for_file_ops("project")
+    assert session.workspace == saved
+
+
+def test_desktop_slash_tag_stays_on_selected_runtime():
+    from api.local_runtimes import resolve_desktop_route
+
+    found = [
+        {"provider": "ollama", "base_url": "http://127.0.0.1:11434/v1", "models": ["mlx/reader"]},
+        {"provider": "mlx", "base_url": "http://127.0.0.1:8080/v1", "models": ["reader"]},
+    ]
+    assert resolve_desktop_route("mlx/reader", "ollama", found=found) == (
+        "mlx/reader", "custom:ollama", found[0]["base_url"],
+    )
+
+
 def test_desktop_csv_prefix_is_not_a_bitmap():
     from api.streaming import _desktop_image_mime_from_header
 
@@ -921,6 +962,12 @@ def test_desktop_checks_handle_setup_and_output_only_flags():
     assert not failures
     assert _desktop_check_key("pytest -q") == _desktop_check_key("python -m pytest --disable-warnings")
     assert _desktop_check_key("npm test -- --silent") != _desktop_check_key("npm test")
+    assert _desktop_check_key("npm --silent test") == _desktop_check_key("npm test")
+    _record_desktop_check(failures, _desktop_check_key("npm run build && cd web && npm test"), 1)
+    _record_desktop_check(failures, _desktop_check_key("npm run build && npm test"), 0)
+    assert failures
+    _record_desktop_check(failures, _desktop_check_key("cd web && npm test"), 0)
+    assert not failures
 
 
 def test_desktop_preflight_uses_effective_file_limit(monkeypatch):

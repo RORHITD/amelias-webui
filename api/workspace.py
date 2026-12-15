@@ -815,6 +815,21 @@ def list_workspace_suggestions(prefix: str = "", limit: int = 12) -> list[str]:
     return suggestions[:limit]
 
 
+def desktop_bound_project_workspace(session, requested_workspace=None):
+    if os.environ.get("AMELIA_DESKTOP") != "1" or not getattr(session, "project_id", None):
+        return None
+    saved = getattr(session, "workspace", None)
+    try:
+        if not saved:
+            raise ValueError("Missing project folder")
+        workspace = resolve_trusted_workspace(saved)
+    except ValueError as exc:
+        raise ValueError("This project's folder is unavailable. Reopen the project before continuing.") from exc
+    if requested_workspace and resolve_trusted_workspace(requested_workspace) != workspace:
+        raise ValueError("This conversation belongs to a different folder. Reopen its project to continue.")
+    return str(workspace)
+
+
 def resolve_trusted_workspace(path: str | Path | None = None) -> Path:
     """Resolve and validate a workspace path.
 

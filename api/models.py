@@ -5729,9 +5729,11 @@ def get_session_for_file_ops(sid: str):
             active_profile,
         )
         raise KeyError(sid)
-    try:
-        from api.workspace import resolve_implicit_workspace_with_recovery
+    from api.workspace import desktop_bound_project_workspace, resolve_implicit_workspace_with_recovery
 
+    if desktop_bound_project_workspace(session) is not None:
+        return session
+    try:
         stored_workspace = getattr(session, "workspace", None)
         workspace, recovered = resolve_implicit_workspace_with_recovery(
             stored_workspace,
