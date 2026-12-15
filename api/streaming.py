@@ -28,7 +28,7 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 from api.desktop_document_readers import (
-    DESKTOP_ATTACHMENT_MAX_BYTES, DESKTOP_FILE_MAX_CHARS, DESKTOP_TOTAL_MAX_CHARS,
+    desktop_upload_file_limit, DESKTOP_FILE_MAX_CHARS, DESKTOP_TOTAL_MAX_CHARS,
     DESKTOP_PHOTO_MAX_PIXELS,
 )
 from api.config import (
@@ -3300,6 +3300,14 @@ def _desktop_attachment_image_mime(attachment, path):
 def _desktop_image_mime_from_header(raw):
     for magic, types in _IMAGE_MAGIC.items():
         if magic and raw.startswith(magic):
+            if magic == b"BM" and (
+                len(raw) < 26
+                or raw[6:10] != b"\0" * 4
+                or int.from_bytes(raw[14:18], "little") not in {12, 40, 52, 56, 64, 108, 124}
+                or not 14 + int.from_bytes(raw[14:18], "little")
+                <= int.from_bytes(raw[10:14], "little") < int.from_bytes(raw[2:6], "little")
+            ):
+                continue
             if magic == b"RIFF" and raw[8:12] != b"WEBP":
                 continue
             return next(iter(types))
@@ -3365,8 +3373,8 @@ def _desktop_attachment_text(attachments, session_id, workspace=None):
             continue
         try:
             with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
-                raw = source.read(DESKTOP_ATTACHMENT_MAX_BYTES + 1)
-            if len(raw) > DESKTOP_ATTACHMENT_MAX_BYTES:
+                raw = source.read(desktop_upload_file_limit() + 1)
+            if len(raw) > desktop_upload_file_limit():
                 raise ValueError("file is too large")
             suffix = path.suffix.lower()
             if suffix in DOC_SUFFIXES or suffix == ".zip":
@@ -3455,15 +3463,15 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
                 if root is None or not path.is_relative_to(root):
                     raise ValueError("attachment unavailable")
                 with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
-                    raw = source.read(DESKTOP_ATTACHMENT_MAX_BYTES + 1)
+                    raw = source.read(desktop_upload_file_limit() + 1)
                 mime = _desktop_image_mime_from_header(raw) or mime
-                valid = len(raw) <= DESKTOP_ATTACHMENT_MAX_BYTES and _desktop_image_complete(raw, mime)
+                valid = len(raw) <= desktop_upload_file_limit() and _desktop_image_complete(raw, mime)
             except (OSError, ValueError, RuntimeError):
                 valid = False
             if not valid:
                 raise ValueError(
                     f"Your computer can't read {path.name}. Attach a PNG under "
-                    f"{DESKTOP_ATTACHMENT_MAX_BYTES:,} bytes and {DESKTOP_PHOTO_MAX_PIXELS:,} pixels."
+                    f"{desktop_upload_file_limit():,} bytes and {DESKTOP_PHOTO_MAX_PIXELS:,} pixels."
                 )
             data = base64.b64encode(raw).decode("ascii")
             parts.append({'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}})
@@ -8845,11 +8853,14 @@ def _desktop_check_key(command, workdir=None):
             else:
                 parts[-1].append(word)
         keys = tuple(_desktop_check_key(shlex.join(part), directory[0]) for part in parts)
-        return keys if all(keys) else None
+        checks = tuple(key for key in keys if key)
+        return checks or None
     if not words or any(word in {"||", ";", "|", "--version", "-V", "--help", "-h"} for word in words):
         return None
     if words[:1] == ["npx"]:
         words = words[1:]
+    if not words:
+        return None
     if words[0] in {"pytest", "ruff", "mypy", "tsc", "vitest"}:
         pass
     elif words[:2] in (["cargo", "build"], ["cargo", "check"], ["cargo", "test"], ["make", "test"]):
@@ -8863,6 +8874,10 @@ def _desktop_check_key(command, workdir=None):
     else:
         return None
     flags = {"-q", "--quiet", "-v", "--verbose"}
+    if words[0] in {"npm", "pnpm", "yarn", "bun"}:
+        flags.add("--silent")
+    if words[0] == "pytest":
+        flags.add("--disable-warnings")
     if "--" in words:
         separator = words.index("--")
         return directory + tuple(word for word in words[:separator] if word not in flags and not re.fullmatch(r"-[vq]+", word)) + tuple(words[separator:])
@@ -11162,14 +11177,16 @@ def _run_agent_streaming(
                     if not isinstance(result, dict):
                         return result
                     _local_draft[0] = str(result.get("final_response") or "")
-                    if not getattr(s, "project_id", None) or result.get("completed") is False or result.get("interrupted"):
+                    if desktop_help is None or not getattr(s, "project_id", None) or result.get("interrupted"):
                         return result
+                    if result.get("completed") is False:
+                        return {**result, "_desktop_build_incomplete": True}
                     reply = _local_draft[0].strip().lower()
                     if _desktop_command_failures:
                         return {**result, "completed": False, "_desktop_build_incomplete": True,
                                 "error": "One or more build checks are still failing."}
                     if reply:
-                        if reply.startswith(("i can't ", "i can’t ", "i cannot ", "i’m unable to ", "i'm unable to ")):
+                        if reply.startswith(("i can't ", "i can’t ", "i cannot ", "i’m unable to ", "i'm unable to ", "sorry, i'm unable to ", "sorry, i’m unable to ")):
                             return {**result, "completed": False, "_desktop_build_incomplete": True,
                                     "error": "The model refused the build."}
                         if re.search(r"\bpaste (?:it|this|the code) into\b", reply) or re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b|copy (?:this|the following)(?: code)? into\b)", reply):

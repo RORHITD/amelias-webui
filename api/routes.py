@@ -13030,7 +13030,12 @@ def _render_index_shell_base() -> str:
 
     index_path = api_config.get_index_html_path()
     st = index_path.stat()
-    sig = (index_path, st.st_size, st.st_mtime_ns)
+    upload_limit = MAX_UPLOAD_BYTES
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        from api.desktop_document_readers import desktop_upload_file_limit
+
+        upload_limit = desktop_upload_file_limit()
+    sig = (index_path, st.st_size, st.st_mtime_ns, upload_limit)
     with _INDEX_SHELL_CACHE_LOCK:
         cached = _INDEX_SHELL_CACHE.get("base")
         if cached and cached[0] == sig:
@@ -13041,7 +13046,7 @@ def _render_index_shell_base() -> str:
     base = (
         index_path.read_text(encoding="utf-8")
         .replace("__WEBUI_VERSION__", version_token)
-        .replace("__MAX_UPLOAD_BYTES__", str(MAX_UPLOAD_BYTES))
+        .replace("__MAX_UPLOAD_BYTES__", str(upload_limit))
     )
     with _INDEX_SHELL_CACHE_LOCK:
         _INDEX_SHELL_CACHE["base"] = (sig, base)
@@ -24657,7 +24662,7 @@ def _handle_chat_start(handler, body, diag=None):
                     path = Path(raw_path).resolve(strict=True)
                     file_root = inbox if path.is_relative_to(attachment_root) else root
                     with os.fdopen(open_anchored_fd(file_root, path, want_dir=False), "rb") as source:
-                        verified_mime = _desktop_image_mime_from_header(source.read(12))
+                        verified_mime = _desktop_image_mime_from_header(source.read(26))
                     attachment["path"] = str(path)
                     if verified_mime:
                         attachment["mime"] = verified_mime
@@ -24844,9 +24849,27 @@ def _handle_chat_start(handler, body, diag=None):
 
 
 
+def _desktop_bound_project_workspace(session, requested_workspace):
+    if os.environ.get("AMELIA_DESKTOP") != "1" or not getattr(session, "project_id", None):
+        return None
+    saved = getattr(session, "workspace", None)
+    try:
+        if not saved:
+            raise ValueError("Missing project folder")
+        workspace = resolve_trusted_workspace(saved)
+    except ValueError as exc:
+        raise ValueError("This project's folder is unavailable. Reopen the project before continuing.") from exc
+    if requested_workspace and resolve_trusted_workspace(requested_workspace) != workspace:
+        raise ValueError("This conversation belongs to a different folder. Reopen its project to continue.")
+    return str(workspace)
+
+
 def _resolve_chat_workspace_with_recovery(s, requested_workspace) -> str:
     """Recover stale implicit session workspaces without hiding explicit errors."""
     explicit = requested_workspace not in (None, "")
+    bound = _desktop_bound_project_workspace(s, requested_workspace)
+    if bound is not None:
+        return bound
     if explicit:
         return str(resolve_trusted_workspace(requested_workspace))
     stored_workspace = getattr(s, "workspace", None)
@@ -24866,6 +24889,9 @@ def _resolve_chat_workspace_with_recovery(s, requested_workspace) -> str:
 
 def _resolve_chat_workspace_for_regeneration(s, requested_workspace) -> str:
     """Resolve regeneration's workspace without persisting before start acceptance."""
+    bound = _desktop_bound_project_workspace(s, requested_workspace)
+    if bound is not None:
+        return bound
     if requested_workspace not in (None, ""):
         return str(resolve_trusted_workspace(requested_workspace))
     workspace, _recovered = resolve_implicit_workspace_with_recovery(

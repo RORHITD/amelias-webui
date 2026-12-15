@@ -265,12 +265,13 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
 
 
 @pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "exhausted_checks", "read_then_instructions", "save_instructions", "local_success", "cargo_rerun", "npm_probe",
-    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "fast_refusal", "unrelated_chat"])
+    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "unrelated_chat"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
     from api.config import SESSION_AGENT_CACHE
 
+    fast_refusal = attempt in {"fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal"}
     repeat_ids_on_fast = attempt == "repeated_ids"
     exhausted = attempt == "exhausted_checks"
     checks_on_fast = attempt in {"checks_on_fast", "exhausted_checks"}
@@ -341,6 +342,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 replies = {
                     "refused_build": "I can't build that.",
                     "fast_refusal": "I can't build that.",
+                    "fast_incomplete_refusal": "I can't build that.",
+                    "fast_apologetic_refusal": "I can't build that.",
                     "instructions_only": "Create index.html and paste this code into it.",
                     "apologetic_refusal": "Sorry, I cannot create websites.",
                     "copy_instructions": "Copy this into index.html to make your page.",
@@ -404,8 +407,9 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 headers={"Authorization": "Bearer " + self.kwargs["api_key"]},
             ), timeout=2) as response:
                 answer = json.load(response)["choices"][0]["message"]
-            if attempt == "fast_refusal":
-                return {"messages": messages, "completed": True, "final_response": "I can't build that."}
+            if fast_refusal:
+                reply = "Sorry, I'm unable to build this." if attempt == "fast_apologetic_refusal" else "I can't build that."
+                return {"messages": messages, "completed": attempt != "fast_incomplete_refusal", "final_response": reply}
             if checks_on_fast or failed_checks:
                 cmd = {"command": {
                     "pnpm_failure": "pnpm run test",
@@ -437,7 +441,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             streaming._run_agent_streaming(
                 session.session_id, prompt, session.model, session.workspace, stream_id,
                 model_provider=session.model_provider, desktop_help=make_help(
-                    monkeypatch, origin, policy_headers(cap="fast") if attempt == "fast_refusal" else None,
+                    monkeypatch, origin, policy_headers(cap="fast") if fast_refusal else None,
                 ),
                 attachments=attachments,
             )
@@ -470,14 +474,14 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     assert [call[0] for call in calls] == [
         "/v1/machines/next-model", "/v1/machines/model",
     ] * (2 if climbs else 1)
-    assert calls[0][2]["outcome"] == expected.get(attempt, "tool_error")
+    assert calls[0][2]["outcome"] == ("refused" if fast_refusal else expected.get(attempt, "tool_error"))
     if checks_on_fast:
         assert calls[2][2]["outcome"] == "truncated"
     persisted = json.loads((tmp_path / f"{session.session_id}.json").read_text())
     assert persisted["model"] == "coding:7b"
     assert persisted["model_provider"] == "custom:ollama"
     assert persisted["estimated_cost"] == pytest.approx(0.025 if climbs else 0.0125)
-    if attempt == "fast_refusal":
+    if fast_refusal:
         assert all(event != "done" for event, _ in q.queue)
         assert any(event == "apperror" for event, _ in q.queue)
         assert persisted["messages"][-1]["paid_help_cents"] == pytest.approx(1.25)
@@ -878,3 +882,50 @@ def test_desktop_upload_formats_share_configured_file_limit(tmp_path, monkeypatc
             rfile=BytesIO(body), headers={"Content-Type": content_type, "Content-Length": str(len(body))},
         )
         assert upload.handle_upload(handler)[0] == expected
+
+
+@pytest.mark.parametrize("resolver", [
+    "_resolve_chat_workspace_with_recovery", "_resolve_chat_workspace_for_regeneration",
+])
+def test_missing_desktop_project_does_not_switch_workspace(monkeypatch, tmp_path, resolver):
+    from types import SimpleNamespace
+    from api import routes
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setattr(routes, "get_last_workspace", lambda: tmp_path)
+    session = SimpleNamespace(project_id="project", workspace=str(tmp_path / "missing"))
+    for requested in (None, str(tmp_path)):
+        with pytest.raises(ValueError, match="Reopen the project"):
+            getattr(routes, resolver)(session, requested)
+    assert session.workspace == str(tmp_path / "missing")
+
+
+def test_desktop_csv_prefix_is_not_a_bitmap():
+    from api.streaming import _desktop_image_mime_from_header
+
+    assert not _desktop_image_mime_from_header(b"BMW repair estimate,price\n")
+    bmp = bytes.fromhex(
+        "42 4d 3a 00 00 00 00 00 00 00 36 00 00 00"
+        " 28 00 00 00 01 00 00 00 01 00 00 00"
+    )
+    assert _desktop_image_mime_from_header(bmp) == "image/bmp"
+
+
+def test_desktop_checks_handle_setup_and_output_only_flags():
+    from api.streaming import _desktop_check_key, _record_desktop_check
+
+    failures = {}
+    _record_desktop_check(failures, _desktop_check_key("npm ci && npm test"), 1)
+    assert failures
+    _record_desktop_check(failures, _desktop_check_key("npm test --silent"), 0)
+    assert not failures
+    assert _desktop_check_key("pytest -q") == _desktop_check_key("python -m pytest --disable-warnings")
+    assert _desktop_check_key("npm test -- --silent") != _desktop_check_key("npm test")
+
+
+def test_desktop_preflight_uses_effective_file_limit(monkeypatch):
+    from api import config, routes
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setattr(config, "MAX_UPLOAD_BYTES", 1_048_576)
+    assert "maxUploadBytes:1048576" in routes._render_index_shell_base()
