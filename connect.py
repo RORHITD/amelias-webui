@@ -103,7 +103,10 @@ class WS:
         self._buf = b""
 
     @classmethod
-    def connect(cls, url: str, timeout: float = 30.0) -> "WS":
+    def connect(cls, url: str, timeout: float = 30.0, *, token: str = "") -> "WS":
+        if token and any(not 33 <= ord(char) <= 126 for char in token):
+            raise ValueError("Invalid relay credential")
+        authorization = f"Authorization: Bearer {token}\r\n" if token else ""
         secure = url.startswith("wss://")
         rest = url.split("://", 1)[1]
         hostport, _, path = rest.partition("/")
@@ -123,7 +126,7 @@ class WS:
             "Connection: Upgrade\r\n"
             f"Sec-WebSocket-Key: {key}\r\n"
             "Sec-WebSocket-Version: 13\r\n"
-            "\r\n".encode()
+            f"{authorization}\r\n".encode()
         )
 
         head = b""
@@ -356,7 +359,7 @@ def serve_one(ws: WS, local: str, frame: dict) -> None:
 
 def pump(api: str, token: str, local: str) -> None:
     ws_url = api.replace("https://", "wss://").replace("http://", "ws://")
-    ws = WS.connect(f"{ws_url}/v1/relay/machine?token={token}")
+    ws = WS.connect(f"{ws_url}/v1/relay/machine", token=token)
     print(f"  Connected. Serving {local} to your phone. Ctrl-C to stop.")
     print(f"  To keep this alive after a reboot:  python3 {os.path.abspath(__file__)} --install")
 

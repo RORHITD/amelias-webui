@@ -152,3 +152,29 @@ def test_capabilities_ignores_a_non_dict_media_fetch():
     finally:
         srv.close()
     assert caps == {"bots": True}
+
+
+def test_relay_machine_handshake_keeps_the_token_out_of_each_request_target(monkeypatch):
+    requests = []
+
+    class RelaySocket:
+        def sendall(self, request):
+            requests.append(request)
+
+        def recv(self, _size):
+            return b"HTTP/1.1 403 Forbidden\r\n\r\n"
+
+    monkeypatch.setattr(connect.socket, "create_connection", lambda *_args, **_kwargs: RelaySocket())
+    for _ in range(2):
+        try:
+            connect.pump("http://relay.example", "saved-token", "127.0.0.1:8787")
+        except ConnectionError:
+            pass
+        else:
+            raise AssertionError("the fixture must reject the upgrade")
+
+    assert len(requests) == 2
+    for request in requests:
+        target, *headers = request.split(b"\r\n")
+        assert target == b"GET /v1/relay/machine HTTP/1.1"
+        assert b"Authorization: Bearer saved-token" in headers
