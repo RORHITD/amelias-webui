@@ -13570,15 +13570,15 @@ def handle_get(handler, parsed) -> bool:
             settings["max_tokens"] = None
             settings["max_tokens_effective"] = None
             settings["max_tokens_fallback"] = None
-        # Surface env-var precedence so the UI can disable the password field
-        # instead of silently no-oping the save (#1560). The setting takes
-        # precedence in api.auth.get_password_hash(), but until now the UI
-        # had no way to know — see issue #1139 / #1560.
-        settings["password_env_var"] = bool(
-            os.getenv("HERMES_WEBUI_PASSWORD", "").strip()
+        from api.auth import (
+            DESKTOP_PASSWORD_LOCK_MESSAGE, get_password_hash, is_auth_enabled,
+            managed_password_source,
         )
-        # Auth-state fields for frontend safety badge / confirmation flows
-        from api.auth import get_password_hash, is_auth_enabled
+        source = managed_password_source()
+        settings["password_env_var"] = source == "environment"
+        settings["password_lock_message"] = (
+            DESKTOP_PASSWORD_LOCK_MESSAGE if source == "desktop_file" else None
+        )
         settings["auth_enabled"] = is_auth_enabled()
         settings["password_auth_enabled"] = get_password_hash() is not None
         try:
@@ -17182,7 +17182,12 @@ def handle_post(handler, parsed) -> bool:
         # succeeding — the previous behaviour returned 200 + a green save toast
         # while every subsequent login still required the env-var password.
         if requested_password or requested_clear_password:
-            if os.getenv("HERMES_WEBUI_PASSWORD", "").strip():
+            from api.auth import DESKTOP_PASSWORD_LOCK_MESSAGE, managed_password_source
+
+            source = managed_password_source()
+            if source == "desktop_file":
+                return bad(handler, DESKTOP_PASSWORD_LOCK_MESSAGE, 409)
+            if source == "environment":
                 return bad(
                     handler,
                     "HERMES_WEBUI_PASSWORD env var is set — it overrides the settings password. "

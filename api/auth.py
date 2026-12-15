@@ -401,6 +401,7 @@ def _hash_password(password, *, salt: bytes | None = None) -> str:
 _AUTH_HASH_LOCK = threading.Lock()
 _AUTH_HASH_COMPUTED: bool = False
 _AUTH_HASH_CACHE: str | None = None
+_AUTH_PASSWORD_SOURCE: str | None = None
 
 
 def _invalidate_password_hash_cache() -> None:
@@ -421,6 +422,18 @@ def _desktop_local_password() -> str:
         return ""
 
 
+DESKTOP_PASSWORD_LOCK_MESSAGE = (
+    "Amelia reads this password from the local-password file in the .amelia folder "
+    "on this computer. Edit that file, then restart the local server to apply the change."
+)
+
+
+def managed_password_source() -> str | None:
+    """Return the external source of the active password, when present."""
+    get_password_hash()
+    return _AUTH_PASSWORD_SOURCE
+
+
 def get_password_hash() -> str | None:
     """Return the active password hash, or None if auth is disabled.
     Desktop reads its local password file and standalone reads the environment.
@@ -435,7 +448,7 @@ def get_password_hash() -> str | None:
     concurrent requests only one thread computes PBKDF2, while the fast
     path (after initialisation) requires zero locks.
     """
-    global _AUTH_HASH_COMPUTED, _AUTH_HASH_CACHE
+    global _AUTH_HASH_COMPUTED, _AUTH_HASH_CACHE, _AUTH_PASSWORD_SOURCE
 
     # Fast path — no lock needed once cache is populated.
     if _AUTH_HASH_COMPUTED:
@@ -449,10 +462,13 @@ def get_password_hash() -> str | None:
 
         if os.getenv("AMELIA_DESKTOP", "").strip() == "1":
             password = _desktop_local_password()
+            source = "desktop_file"
         else:
             password = os.getenv('HERMES_WEBUI_PASSWORD', '').strip()
+            source = "environment"
         result = _hash_password(password) if password else load_settings().get('password_hash') or None
 
+        _AUTH_PASSWORD_SOURCE = source if password else None
         _AUTH_HASH_CACHE = result
         _AUTH_HASH_COMPUTED = True
         return result

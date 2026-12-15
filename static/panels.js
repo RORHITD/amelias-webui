@@ -9895,17 +9895,23 @@ async function loadSettingsPanel(){
     // field silently no-ops. Disable it + reveal the lock banner so the UI
     // tells the truth before a user tries (and the backend now also returns
     // 409 as defense-in-depth).
-    const pwEnvLocked=!!settings.password_env_var;
+    const pwLockMessage=settings.password_lock_message;
+    const pwEnvLocked=!!(settings.password_env_var||pwLockMessage);
     _settingsPasswordEnvLocked=pwEnvLocked;
     const pwLockBanner=$('settingsPasswordEnvLock');
     if(pwField){
       pwField.disabled=pwEnvLocked;
       if(pwEnvLocked){
         pwField.value='';
-        pwField.placeholder=t('password_env_var_locked_placeholder')||pwField.placeholder;
+        pwField.placeholder=pwLockMessage?'':t('password_env_var_locked_placeholder');
+      }else{
+        pwField.placeholder=t('password_placeholder');
       }
     }
-    if(pwLockBanner) pwLockBanner.style.display=pwEnvLocked?'block':'none';
+    if(pwLockBanner){
+      pwLockBanner.textContent=pwLockMessage||t('password_env_var_locked');
+      pwLockBanner.style.display=pwEnvLocked?'block':'none';
+    }
     // Show auth buttons only when auth is active
     try{
       const authStatus=await api('/api/auth/status');

@@ -284,3 +284,44 @@ class TestAuthDisabledAcknowledged:
         _clear_password_raw()
         from api.auth import _invalidate_password_hash_cache
         _invalidate_password_hash_cache()
+
+@pytest.mark.parametrize("update", [{"_set_password": "newpw"}, {"_clear_password": True}])
+def test_desktop_file_password_locks_settings(monkeypatch, tmp_path, update):
+    from api import auth
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setenv("HERMES_WEBUI_PASSWORD", "stale")
+    monkeypatch.setattr(auth.Path, "home", lambda: tmp_path)
+    folder = tmp_path / ".amelia"
+    folder.mkdir()
+    (folder / "local-password").write_text("filepw\n", encoding="utf-8")
+    _set_password_raw("filepw")
+
+    payload, status = _get_settings()
+    assert status == 200
+    assert payload["password_env_var"] is False
+    assert "local-password" in payload["password_lock_message"]
+    update["_current_password"] = "filepw"
+    assert _post_settings(update).status == 409
+    assert auth.verify_password("filepw")
+    assert not auth.verify_password("newpw")
+    assert not auth.verify_password("stale")
+
+
+def test_desktop_without_file_allows_settings_changes_with_stale_env(monkeypatch, tmp_path):
+    from api import auth
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setenv("HERMES_WEBUI_PASSWORD", "stale")
+    monkeypatch.setattr(auth.Path, "home", lambda: tmp_path)
+    _set_password_raw("oldpw")
+
+    payload, status = _get_settings()
+    assert status == 200
+    assert payload["password_env_var"] is False
+    assert payload["password_lock_message"] is None
+    assert _post_settings({"_set_password": "newpw", "_current_password": "oldpw"}).status == 200
+    assert auth.verify_password("newpw")
+    assert not auth.verify_password("oldpw")
+    assert _post_settings({"_clear_password": True, "_current_password": "newpw"}).status == 200
+    assert not auth.is_password_auth_enabled()
