@@ -271,7 +271,10 @@ def _handle_upload_json(handler, content_length: int):
     # Taking the basename means there is no path to traverse in the first
     # place -- a sanitiser that resolves the path first would happily accept
     # "sub/../../etc/x" through the right symlink.
-    safe = _re.sub(r'[^A-Za-z0-9._-]', '_', Path(name).name)[:80] or 'upload'
+    safe = _re.sub(r'[^A-Za-z0-9._-]', '_', Path(name).name) or 'upload'
+    suffix = Path(safe).suffix[:20]
+    if len(safe) > 80:
+        safe = safe[:80 - len(suffix)] + suffix
     if safe.startswith('.'):
         safe = '_' + safe                       # never a dotfile, never ".."
     session_id = body.get('session_id')

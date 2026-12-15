@@ -23428,6 +23428,8 @@ def _start_chat_stream_for_session(
     if external_runtime_owned is None:
         external_runtime_owned = webui_gateway_chat_enabled(get_config())
     backend_is_gateway = bool(external_runtime_owned)
+    if os.environ.get("AMELIA_DESKTOP") == "1" and (backend_is_gateway or moa_config is not None):
+        return {"error": "Choose a model on this computer and try again.", "_status": 409}
     stale_response = _agent_runtime_barrier_response(
         external_runtime_owned=backend_is_gateway,
     )
@@ -24807,6 +24809,8 @@ def _normalize_chat_attachments(raw_attachments):
 
 def _handle_chat_sync(handler, body):
     """Fallback synchronous chat endpoint (POST /api/chat). Not used by frontend."""
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        return bad(handler, "Open the conversation in Amelia and send your message again.", 409)
     stale_response = _agent_runtime_barrier_response(runner_local_owned=False)
     if stale_response is not None:
         return j(handler, stale_response, status=409)

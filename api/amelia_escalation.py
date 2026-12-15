@@ -129,9 +129,13 @@ def next_rung(policy: TurnPolicy, current: str | None) -> tuple[str, str] | None
     return rungs[i + 1] if i + 1 < len(rungs) else None
 
 
-def is_local_turn(provider: str | None, base_url: str | None) -> bool:
+def is_local_turn(provider: str | None, base_url: str | None, model: str | None = None) -> bool:
     """Did this turn run on a model on this computer? Only those escalate:
     a turn already on one of Amelia's models has nothing to hand over."""
+    from api.amelia_bots import runs_elsewhere
+
+    if runs_elsewhere(model or ""):
+        return False
     p = str(provider or "").strip().lower()
     if not (p == "custom" or p.startswith("custom:") or p in ("ollama", "lmstudio", "local")):
         return False
@@ -145,7 +149,7 @@ def is_local_turn(provider: str | None, base_url: str | None) -> bool:
     # ladder from the bottom.
     if parts.path.startswith(_RELAY_PATH):
         return False
-    return host in ("127.0.0.1", "localhost", "::1")
+    return parts.scheme in ("http", "https") and host in ("127.0.0.1", "localhost", "::1")
 
 
 # ── Why a turn ended unfinished ─────────────────────────────────────────────

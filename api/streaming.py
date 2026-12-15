@@ -3281,40 +3281,71 @@ def _resolve_image_input_mode(cfg: dict, active_provider: str = "", active_model
     return "native"
 
 
-def _desktop_attachment_text(attachments, session_id):
+def _desktop_attachment_image_mime(attachment, path):
+    mime = str(attachment.get("mime") or "").lower().split(";", 1)[0].strip()
+    if mime.startswith("image/"):
+        return mime
+    guessed = mimetypes.guess_type(path.name)[0] or ""
+    return guessed if guessed.startswith("image/") else ""
+
+
+def _desktop_attachment_text(attachments, session_id, workspace=None):
     """Read only files from this conversation's inbox, with bounded input."""
-    from api.office_documents import preview_office_document
-    from api.upload import _session_attachment_dir
+    import subprocess
+    import sys
+    from api.desktop_document_readers import DOC_SUFFIXES
+    from api.upload import _attachment_root, _session_attachment_dir
     from api.workspace import open_anchored_fd
 
     inbox = _session_attachment_dir(session_id)
+    workspace = Path(workspace).resolve() if workspace else None
     contexts = []
+    total = 0
     for attachment in attachments:
         raw_path = attachment.get("path")
         if not raw_path:
+            if workspace is not None:
+                raise ValueError("An attachment is unavailable. Attach it again and retry.")
             continue
         path = Path(raw_path).absolute()
-        if not path.is_relative_to(inbox):
+        root = inbox if path.is_relative_to(_attachment_root()) else workspace
+        if root is None or not path.is_relative_to(root):
+            if workspace is not None:
+                raise ValueError(f"{path.name} is unavailable in this conversation. Attach it again.")
             continue
-        mime = mimetypes.guess_type(path.name)[0] or ""
-        if mime.startswith("image/"):
+        if _desktop_attachment_image_mime(attachment, path):
             continue
         try:
-            with os.fdopen(open_anchored_fd(inbox, path, want_dir=False), "rb") as source:
+            with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
                 raw = source.read(4 * 1024 * 1024 + 1)
             if len(raw) > 4 * 1024 * 1024:
                 raise ValueError("file is too large")
-            if path.suffix.lower() in (".docx", ".xlsx", ".pptx"):
-                content = preview_office_document(path, raw)["content"]
+            suffix = path.suffix.lower()
+            if suffix in DOC_SUFFIXES or suffix == ".zip":
+                reader = Path(__file__).with_name("desktop_document_readers.py")
+                result = subprocess.run(
+                    [sys.executable, str(reader), suffix],
+                    input=raw, capture_output=True, timeout=8, check=False,
+                )
+                if result.returncode == 3:
+                    raise OverflowError()
+                if result.returncode:
+                    raise ValueError("no readable text")
+                content = result.stdout.decode("utf-8")
             else:
                 content = raw.decode("utf-8")
                 if "\x00" in content:
                     raise ValueError("binary file")
-        except (OSError, ValueError, ImportError, RuntimeError):
+            total += len(content)
+            if len(content) > 100_000 or total > 300_000:
+                raise OverflowError()
+        except OverflowError:
+            raise ValueError(f"{path.name} is too large to read here. Attach a smaller excerpt.") from None
+        except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
             raise ValueError(
                 f"Your computer can't read {path.name}. Try uploading it as a text file."
             ) from None
-        contexts.append(f"Attachment: {path.name}\n{content[:100_000]}")
+        contexts.append(f"Attachment: {path.name}\n{content}")
     return "\n\n".join(contexts)
 
 
@@ -3347,6 +3378,7 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
     # multimodal embeds still build the base64 image_url part. The
     # _attachment_root() helper applies expanduser+resolve and is also reused
     # by _upload_destination — single source of truth for the inbox root.
+    attachment_root = None
     try:
         from api.upload import _attachment_root, _session_attachment_dir
         attachment_root = _session_attachment_dir(session_id) if session_id else _attachment_root()
@@ -3354,12 +3386,37 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
     except Exception:
         _allowed_roots = (workspace_root,)
     image_count = 0
+    strict = session_id is not None and os.environ.get("AMELIA_DESKTOP") == "1"
 
     for att in attachments or []:
         if not isinstance(att, dict):
             continue
         raw_path = str(att.get('path') or '').strip()
         if not raw_path:
+            continue
+        if strict:
+            path = Path(raw_path).expanduser().absolute()
+            mime = _desktop_attachment_image_mime(att, path)
+            if not mime:
+                continue
+            from api.workspace import open_anchored_fd
+            try:
+                from api.upload import _attachment_root
+                root = attachment_root if path.is_relative_to(_attachment_root()) else workspace_root
+                if root is None or not path.is_relative_to(root):
+                    raise ValueError("attachment unavailable")
+                with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
+                    raw = source.read(_NATIVE_IMAGE_MAX_BYTES + 1)
+                if len(raw) > _NATIVE_IMAGE_MAX_BYTES or not any(
+                    magic and raw.startswith(magic) and mime in mimes
+                    for magic, mimes in _IMAGE_MAGIC.items()
+                ):
+                    raise ValueError("invalid image")
+                data = base64.b64encode(raw).decode("ascii")
+            except (OSError, ValueError, RuntimeError):
+                raise ValueError(f"Your computer can't read {path.name}. Attach a smaller PNG or JPEG and try again.") from None
+            parts.append({'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}})
+            image_count += 1
             continue
         try:
             path = Path(raw_path).expanduser().resolve()
@@ -4362,6 +4419,8 @@ def generate_title_raw_via_aux(
     base_url: str = '',
 ) -> tuple[Optional[str], str]:
     """Return (raw_text, status) via auxiliary LLM route."""
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        return None, 'local_summary'
     if not user_text or not assistant_text:
         return None, 'missing_exchange'
     qa, prompts = _title_prompts(user_text, assistant_text)
@@ -4442,6 +4501,8 @@ def generate_title_raw_via_aux(
 
 def generate_title_raw_via_agent(agent, user_text: str, assistant_text: str) -> tuple[Optional[str], str]:
     """Return (raw_text, status) via active-agent route."""
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        return None, 'local_summary'
     if not user_text or not assistant_text:
         return None, 'missing_exchange'
     if agent is None:
@@ -4858,6 +4919,10 @@ def _run_background_title_refresh(session_id: str, user_text: str, assistant_tex
                 next_title, llm_status, raw_preview = _generate_llm_session_title_via_aux(user_text, assistant_text)
                 if not next_title and agent and llm_status in ('llm_error_aux', 'llm_invalid_aux'):
                     next_title, llm_status, raw_preview = _generate_llm_session_title_for_agent(agent, user_text, assistant_text)
+        if not next_title and os.environ.get("AMELIA_DESKTOP") == "1":
+            fallback = _fallback_title_from_exchange(user_text, assistant_text)
+            if fallback and not _is_generic_fallback_title(fallback):
+                next_title = fallback
         if not next_title:
             _put_title_status(put_event, session_id, 'refresh_skipped', llm_status or 'empty', effective, raw_preview)
             return
@@ -10180,7 +10245,7 @@ def _run_agent_streaming(
             _desktop_local_only = os.environ.get("AMELIA_DESKTOP") == "1"
             if _desktop_local_only:
                 from api.amelia_escalation import is_local_turn
-                if not is_local_turn(resolved_provider, resolved_base_url):
+                if not is_local_turn(resolved_provider, resolved_base_url, resolved_model):
                     raise ValueError("Choose a model on this computer and try again.")
 
             _fallback_chain = []
@@ -10730,11 +10795,11 @@ def _run_agent_streaming(
                 pending_async_acceptances=_pending_async_acceptances,
             )
             if _desktop_local_only and attachments:
-                attachment_text = _desktop_attachment_text(attachments, session_id)
+                attachment_text = _desktop_attachment_text(attachments, session_id, workspace)
                 if attachment_text:
                     workspace_ctx += "\n\n" + attachment_text + "\n\n"
                 if any(
-                    (mimetypes.guess_type(att.get("path") or "")[0] or "").startswith("image/")
+                    _desktop_attachment_image_mime(att, Path(att.get("path") or ""))
                     for att in attachments
                 ) and _resolve_image_input_mode(
                     _cfg, resolved_provider or "", resolved_model or "",

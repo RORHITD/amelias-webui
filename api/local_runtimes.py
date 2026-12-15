@@ -197,6 +197,9 @@ def plan(config_data: dict, found: list[dict], *, can_run: bool) -> dict | None:
     """The config to write, or None when nothing should change. Pure."""
     if not found or local_provider_configured(config_data):
         return None
+    if not can_run and not best_pick(found):
+        # Keep discovery running until a usable automatic default exists.
+        return None
     new = dict(config_data or {})
     providers = list(new.get("custom_providers") or []) if isinstance(new.get("custom_providers"), list) else []
     names = {str(cp.get("name") or "").strip().lower() for cp in providers if isinstance(cp, dict)}

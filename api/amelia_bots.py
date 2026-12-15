@@ -1031,6 +1031,9 @@ def choose_model_endpoint(posture: str, model_hint: str | None) -> dict:
     if posture == "private":
         raise NoLocalModelError("no local model reachable and posture is private")
 
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        raise NoLocalModelError("Choose an installed chat model or download a recommended model on this computer.")
+
     own_key = _own_api_key()
     if own_key:
         return {
