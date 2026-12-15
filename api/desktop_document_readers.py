@@ -9,6 +9,9 @@ DESKTOP_PHOTO_MAX_COUNT = 4
 DESKTOP_FILE_MAX_CHARS = 100_000
 DESKTOP_TOTAL_MAX_CHARS = DESKTOP_FILE_MAX_COUNT * DESKTOP_FILE_MAX_CHARS
 DESKTOP_RELAY_MAX_BYTES = 2_000_000
+DESKTOP_PHOTO_MAX_PIXELS = 16_000_000
+DESKTOP_ARCHIVE_MAX_ENTRIES = 250
+DESKTOP_ARCHIVE_MAX_EXPANDED_BYTES = 24_000_000
 
 
 def desktop_attachment_limits():
@@ -19,6 +22,9 @@ def desktop_attachment_limits():
         "per_file_text_chars": DESKTOP_FILE_MAX_CHARS,
         "total_text_chars": DESKTOP_TOTAL_MAX_CHARS,
         "paid_relay_request_bytes": DESKTOP_RELAY_MAX_BYTES,
+        "per_photo_pixels": DESKTOP_PHOTO_MAX_PIXELS,
+        "archive_entries": DESKTOP_ARCHIVE_MAX_ENTRIES,
+        "archive_expanded_bytes": DESKTOP_ARCHIVE_MAX_EXPANDED_BYTES,
     }
 
 # ── Documents that are not text ──────────────────────────────────────────────
@@ -350,8 +356,10 @@ def _chat_document(path, limit: int) -> str:
 
     with zipfile.ZipFile(path) as archive:
         items = archive.infolist()
-        if len(items) > 250 or sum(item.file_size for item in items) > 24_000_000:
-            raise OverflowError()
+        if len(items) > DESKTOP_ARCHIVE_MAX_ENTRIES:
+            raise OverflowError(f"The archive exceeds {DESKTOP_ARCHIVE_MAX_ENTRIES} entries.")
+        if sum(item.file_size for item in items) > DESKTOP_ARCHIVE_MAX_EXPANDED_BYTES:
+            raise OverflowError("The archive exceeds 24 MB when expanded.")
         if suffix != ".zip":
             return _document_text(path)
 
@@ -417,7 +425,9 @@ if __name__ == "__main__":
         if not text.strip():
             sys.exit(2)
         sys.stdout.buffer.write(text.encode("utf-8"))
-    except OverflowError:
+    except OverflowError as exc:
+        if str(exc):
+            print(str(exc), file=sys.stderr)
         sys.exit(3)
     except Exception:
         sys.exit(2)

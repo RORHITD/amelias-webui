@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 from api.desktop_document_readers import (
     DESKTOP_ATTACHMENT_MAX_BYTES, DESKTOP_FILE_MAX_CHARS, DESKTOP_TOTAL_MAX_CHARS,
+    DESKTOP_PHOTO_MAX_PIXELS,
 )
 from api.config import (
     get_config,
@@ -3308,7 +3309,7 @@ def _desktop_image_complete(raw: bytes, mime: str) -> bool:
         return _desktop_image_has_payload(raw, mime)
     try:
         with Image.open(BytesIO(raw)) as image:
-            if Image.MIME.get(image.format) != mime or image.width * image.height > 16_000_000:
+            if Image.MIME.get(image.format) != mime or image.width * image.height > DESKTOP_PHOTO_MAX_PIXELS:
                 return False
             image.load()
         return True
@@ -3320,12 +3321,14 @@ def _desktop_image_has_payload(raw: bytes, mime: str) -> bool:
     """Minimum structure checks when the engine has no image decoder."""
     if mime == "image/png":
         return (len(raw) >= 57 and raw[12:16] == b"IHDR" and b"IDAT" in raw[33:]
+                and 0 < int.from_bytes(raw[16:20], "big") * int.from_bytes(raw[20:24], "big") <= DESKTOP_PHOTO_MAX_PIXELS
                 and raw.endswith(b"\0\0\0\0IEND\xaeB`\x82"))
     if mime == "image/jpeg":
         return (len(raw) > 32 and raw.endswith(b"\xff\xd9") and b"\xff\xda" in raw
                 and any(b"\xff" + bytes([code]) in raw for code in (0xc0, 0xc1, 0xc2, 0xc3)))
     if mime == "image/gif":
-        return len(raw) > 13 and raw.endswith(b";")
+        return (len(raw) > 13 and raw.endswith(b";")
+                and 0 < int.from_bytes(raw[6:8], "little") * int.from_bytes(raw[8:10], "little") <= DESKTOP_PHOTO_MAX_PIXELS)
     if mime == "image/webp":
         return len(raw) >= 20 and raw[8:12] == b"WEBP" and int.from_bytes(raw[4:8], "little") + 8 == len(raw)
     return len(raw) >= 26 and int.from_bytes(raw[2:6], "little") == len(raw)
@@ -3369,7 +3372,7 @@ def _desktop_attachment_text(attachments, session_id, workspace=None):
                     input=raw, capture_output=True, timeout=8, check=False,
                 )
                 if result.returncode == 3:
-                    raise OverflowError()
+                    raise OverflowError(result.stderr.decode("utf-8", errors="replace").strip())
                 if result.returncode:
                     raise ValueError("no readable text")
                 content = result.stdout.decode("utf-8")
@@ -3380,8 +3383,9 @@ def _desktop_attachment_text(attachments, session_id, workspace=None):
             total += len(content)
             if len(content) > DESKTOP_FILE_MAX_CHARS or total > DESKTOP_TOTAL_MAX_CHARS:
                 raise OverflowError()
-        except OverflowError:
-            raise ValueError(f"{path.name} is too large to read here. Attach a smaller excerpt.") from None
+        except OverflowError as exc:
+            detail = str(exc) or "This file exceeds the attachment size or text limit."
+            raise ValueError(f"{path.name}: {detail} Attach a smaller excerpt.") from None
         except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
             raise ValueError(
                 f"Your computer can't read {path.name}. Try uploading it as a text file."
@@ -3448,11 +3452,15 @@ def _build_native_multimodal_message(workspace_ctx: str, msg_text: str, attachme
                     raise ValueError("attachment unavailable")
                 with os.fdopen(open_anchored_fd(root, path, want_dir=False), "rb") as source:
                     raw = source.read(DESKTOP_ATTACHMENT_MAX_BYTES + 1)
-                if len(raw) > DESKTOP_ATTACHMENT_MAX_BYTES or not _desktop_image_complete(raw, mime):
-                    raise ValueError("invalid image")
-                data = base64.b64encode(raw).decode("ascii")
+                valid = len(raw) <= DESKTOP_ATTACHMENT_MAX_BYTES and _desktop_image_complete(raw, mime)
             except (OSError, ValueError, RuntimeError):
-                raise ValueError(f"Your computer can't read {path.name}. Attach a smaller PNG or JPEG and try again.") from None
+                valid = False
+            if not valid:
+                raise ValueError(
+                    f"Your computer can't read {path.name}. Attach a PNG or JPEG under "
+                    f"{DESKTOP_ATTACHMENT_MAX_BYTES:,} bytes and {DESKTOP_PHOTO_MAX_PIXELS:,} pixels."
+                )
+            data = base64.b64encode(raw).decode("ascii")
             parts.append({'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}})
             image_count += 1
             continue
@@ -8818,16 +8826,31 @@ def _desktop_check_key(command):
         words = shlex.split(command)
     except ValueError:
         return None
+    directory = ()
+    if len(words) >= 4 and words[0] == "cd" and words[2] == "&&":
+        directory = (os.path.normpath(words[1]),)
+        words = words[3:]
     if words[:2] in (["python", "-m"], ["python3", "-m"]):
         words = words[2:]
-    if not words:
+    if not words or any(word in {"&&", "||", ";", "|"} for word in words):
         return None
     if words[0] in {"pytest", "ruff", "mypy", "tsc"}:
-        return tuple(word for word in words if word not in {"-q", "--quiet", "-v", "--verbose"})
-    if words[:2] in (["cargo", "check"], ["cargo", "test"], ["npm", "test"],
-                    ["npm", "run"], ["make", "test"]):
-        return tuple(words)
-    return None
+        pass
+    elif words[:2] in (["cargo", "check"], ["cargo", "test"], ["make", "test"]):
+        pass
+    elif words[0] in {"npm", "pnpm", "yarn", "bun"} and (
+        words[1:2] in (["test"], ["build"], ["lint"], ["typecheck"])
+        or words[1:3] in (["run", "test"], ["run", "build"], ["run", "lint"], ["run", "typecheck"])
+    ):
+        if words[1] == "run":
+            del words[1]
+    else:
+        return None
+    flags = {"-q", "--quiet", "-v", "--verbose"}
+    if "--" in words:
+        separator = words.index("--")
+        return directory + tuple(word for word in words[:separator] if word not in flags) + tuple(words[separator:])
+    return directory + tuple(word for word in words if word not in flags)
 
 
 def _apply_desktop_receipt(session, message, stream_id, receipt):
@@ -10289,6 +10312,9 @@ def _run_agent_streaming(
                             if choice:
                                 alternative = choice, f'custom:{runtime["provider"]}', runtime["base_url"]
                                 break
+                    if _explicitly_picked:
+                        offer = f" Choose {alternative[0]} or attach the text and try again." if alternative else " Attach the text and try again."
+                        raise ValueError("This model can't read photos." + offer)
                     if alternative is not None:
                         route = alternative
                         _desktop_runtime_unavailable = False
@@ -11111,7 +11137,7 @@ def _run_agent_streaming(
                     if reply:
                         if reply.startswith(("i can't ", "i can’t ", "i cannot ", "i’m unable to ", "i'm unable to ")):
                             return {**result, "completed": False, "error": "The model refused the build."}
-                        if re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b)", reply):
+                        if re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b|copy (?:this|the following)(?: code)? into\b)", reply):
                             return {**result, "completed": False, "_desktop_build_incomplete": True,
                                     "error": "The model did not carry out the build."}
                     return result

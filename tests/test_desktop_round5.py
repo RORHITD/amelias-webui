@@ -264,7 +264,8 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
     assert not _desktop_image_complete(b"\xff\xd8\xff\xe0\xff\xd9", "image/jpeg")
 
 
-@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "read_then_instructions", "save_instructions", "local_success"])
+@pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "read_then_instructions", "save_instructions", "local_success", "cargo_rerun", "npm_probe",
+    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
@@ -274,7 +275,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     checks_on_fast = attempt == "checks_on_fast"
     climbs = repeat_ids_on_fast or checks_on_fast
     runtime_lost = attempt == "runtime_lost"
-    local_success = attempt == "local_success"
+    local_success = attempt in {"local_success", "cargo_rerun", "npm_probe"}
+    failed_checks = attempt in {"failed_checks", "pnpm_failure", "subdirectory_failure"}
     monkeypatch.setenv("AMELIA_DESKTOP", "1")
     monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
     monkeypatch.setattr(models, "SESSION_INDEX_FILE", tmp_path / "_index.json")
@@ -288,6 +290,24 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     monkeypatch.setattr("api.config.get_config_for_profile_home", lambda *_: {})
     session = models.Session(session_id="desktop-round5", model="coding:7b",
                              model_provider="custom:ollama", workspace=str(tmp_path))
+    attachments = None
+    if attempt in {"explicit_photo", "automatic_photo"}:
+        from PIL import Image
+
+        image = tmp_path / "photo.png"
+        Image.new("RGB", (2, 2)).save(image)
+        attachments = [{"path": str(image), "mime": "image/png"}]
+        monkeypatch.setattr(local_runtimes, "detect", lambda: [
+            {"provider": "ollama", "base_url": "http://127.0.0.1:11434/v1",
+             "models": ["coding:7b"]},
+            {"provider": "lmstudio", "base_url": "http://127.0.0.1:1234/v1",
+             "models": ["vision"], "pick": "vision"},
+        ])
+        monkeypatch.setattr(local_runtimes, "desktop_vision_model", lambda route: route[0] == "vision")
+        if attempt == "explicit_photo":
+            session.model_explicit_pick_signature = models.model_explicit_pick_signature(
+                session.model, session.model_provider
+            )
     session.project_id = "test-project"
     stream_id = "desktop-round5-stream"
     prompt = "Build a small website with a blue heading"
@@ -313,11 +333,15 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
         def run_conversation(self, **kwargs):
             used.append(self.model)
             messages = [{"role": "user", "content": prompt, "timestamp": 123.0}]
+            if self.model == "vision":
+                assert any(part["type"] == "image_url" for part in kwargs["user_message"])
+                return {"messages": messages, "completed": True, "final_response": "Photo read."}
             if self.model == "coding:7b":
                 replies = {
                     "refused_build": "I can't build that.",
                     "instructions_only": "Create index.html and paste this code into it.",
                     "apologetic_refusal": "Sorry, I cannot create websites.",
+                    "copy_instructions": "Copy this into index.html to make your page.",
                 }
                 if attempt == "read_then_instructions":
                     self.tool_start_callback("read", "read_file", {"path": "brief.txt"})
@@ -327,14 +351,23 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                     return {"messages": messages, "completed": True,
                             "final_response": "Save the following as index.html."}
                 if local_success:
-                    for step, command, code in [("probe", "grep -q x index.html", 1), ("test", "pytest", 0)]:
+                    fail, succeed = {
+                        "local_success": ("grep -q x index.html", "pytest"),
+                        "cargo_rerun": ("cargo test", "cargo test -q"),
+                        "npm_probe": ("npm run env", "npm test"),
+                    }[attempt]
+                    for step, command, code in [("probe", fail, 1), ("test", succeed, 0)]:
                         self.tool_start_callback(step, "terminal", {"command": command})
                         self.tool_complete_callback(step, "terminal", {"command": command}, {"exit_code": code})
                     return {"messages": messages, "completed": True, "final_response": "All 12 passed. No tests failed."}
                 if attempt == "checks_on_fast":
                     return {"messages": messages, "completed": True, "final_response": replies["instructions_only"]}
-                if attempt == "failed_checks":
-                    args = {"command": "pytest"}
+                if failed_checks:
+                    args = {"command": {
+                        "failed_checks": "pytest",
+                        "pnpm_failure": "pnpm test",
+                        "subdirectory_failure": "cd web && npm run build",
+                    }[attempt]}
                     self.tool_start_callback("test-step", "terminal", args)
                     self.tool_complete_callback("test-step", "terminal", args,
                                                 {"exit_code": 1, "output": "2 failed"})
@@ -355,8 +388,11 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 headers={"Authorization": "Bearer " + self.kwargs["api_key"]},
             ), timeout=2) as response:
                 answer = json.load(response)["choices"][0]["message"]
-            if checks_on_fast or attempt == "failed_checks":
-                cmd = {"command": "pytest -q"}
+            if checks_on_fast or failed_checks:
+                cmd = {"command": {
+                    "pnpm_failure": "pnpm run test",
+                    "subdirectory_failure": "cd web && npm run build --quiet",
+                }.get(attempt, "pytest -q")}
                 self.tool_start_callback("check-" + self.model, "terminal", cmd)
                 self.tool_complete_callback("check-" + self.model, "terminal", cmd,
                                             {"exit_code": int(checks_on_fast and self.model == "fast")})
@@ -375,7 +411,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             pass
 
     monkeypatch.setattr(streaming, "_get_ai_agent", lambda: StubAgent)
-    decisions = [] if local_success else [(200, {"to": "gpt-6-luna", "rung": "fast"})]
+    decisions = [] if local_success or attachments else [(200, {"to": "gpt-6-luna", "rung": "fast"})]
     if climbs:
         decisions.append((200, {"to": "gpt-6.2-sol", "rung": "builder"}))
     with accounts_stub(decisions) as (origin, calls):
@@ -383,9 +419,18 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             streaming._run_agent_streaming(
                 session.session_id, prompt, session.model, session.workspace, stream_id,
                 model_provider=session.model_provider, desktop_help=make_help(monkeypatch, origin),
+                attachments=attachments,
             )
         finally:
             SESSION_AGENT_CACHE.pop(session.session_id, None)
+    if attachments:
+        assert calls == []
+        if attempt == "explicit_photo":
+            assert used == []
+            assert any("Choose vision" in str(payload) for _, payload in q.queue)
+        else:
+            assert used == ["vision"]
+        return
     if local_success:
         assert used == ["coding:7b"]
         assert calls == []
@@ -396,7 +441,9 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     expected = {"runtime_lost": "unreachable", "refused_build": "refused",
                 "instructions_only": "truncated", "apologetic_refusal": "truncated",
                 "failed_checks": "truncated", "checks_on_fast": "truncated",
-                "read_then_instructions": "truncated", "save_instructions": "truncated"}
+                "read_then_instructions": "truncated", "save_instructions": "truncated",
+                "pnpm_failure": "truncated", "subdirectory_failure": "truncated",
+                "copy_instructions": "truncated"}
     assert [call[0] for call in calls] == [
         "/v1/machines/next-model", "/v1/machines/model",
     ] * (2 if climbs else 1)
@@ -630,3 +677,58 @@ def test_desktop_check_keys_ignore_probes_and_match_successful_reruns():
     assert _desktop_check_key("grep -q needle index.html") is None
     assert _desktop_check_key("pytest") == _desktop_check_key("python3 -m pytest -q")
     assert _desktop_check_key("pytest tests/a.py") != _desktop_check_key("pytest tests/b.py")
+
+
+def test_desktop_build_checks_match_reruns_and_keep_the_target():
+    from api.streaming import _desktop_check_key
+
+    assert _desktop_check_key("npm run env") is None
+    assert _desktop_check_key("cargo test") == _desktop_check_key("cargo test -q")
+    assert _desktop_check_key("pnpm test") == _desktop_check_key("pnpm run test")
+    assert _desktop_check_key("cd web && npm run build") == ("web", "npm", "build")
+    assert _desktop_check_key("cd web && npm run build") != _desktop_check_key("npm run build")
+
+
+def test_desktop_attachment_limits_include_decoder_constraints():
+    from api.desktop_document_readers import desktop_attachment_limits
+
+    limits = desktop_attachment_limits()
+    assert limits["per_photo_pixels"] == 16_000_000
+    assert limits["archive_entries"] == 250
+    assert limits["archive_expanded_bytes"] == 24_000_000
+
+
+def test_legacy_console_upload_uses_verified_local_conversation(tmp_path, monkeypatch):
+    from io import BytesIO
+    from types import SimpleNamespace
+    from api import upload
+
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setattr(upload, "STATE_DIR", tmp_path)
+    monkeypatch.setattr(upload, "j", lambda _, payload, status=200: (status, payload))
+    seen = []
+    monkeypatch.setattr(upload, "get_session", lambda session_id: seen.append(session_id) or object())
+    monkeypatch.setattr(upload, "_reject_invisible_session", lambda *_: False)
+    body = json.dumps({"name": "test.txt", "data": "dGVzdA==", "session": "console-id"}).encode()
+    status, _ = upload._handle_upload_json(SimpleNamespace(rfile=BytesIO(body)), len(body))
+
+    assert status == 200
+    assert seen == ["console-id"]
+    assert (upload._session_attachment_dir("console-id") / "test.txt").read_bytes() == b"test"
+
+
+def test_archive_reader_rejects_the_first_entry_above_the_published_limit(tmp_path):
+    from zipfile import ZipFile
+    from api.desktop_document_readers import _chat_document, desktop_attachment_limits
+
+    archive = tmp_path / "text.zip"
+    limit = desktop_attachment_limits()["archive_entries"]
+    with ZipFile(archive, "w") as output:
+        for index in range(limit):
+            output.writestr(f"{index}.txt", "hello")
+    assert "hello" in _chat_document(archive, 100_000)
+
+    with ZipFile(archive, "a") as output:
+        output.writestr("extra.txt", "hello")
+    with pytest.raises(OverflowError, match=f"{limit} entries"):
+        _chat_document(archive, 100_000)
