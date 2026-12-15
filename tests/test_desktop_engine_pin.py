@@ -75,3 +75,39 @@ def test_untested_engine_override_still_skips_repair(monkeypatch, tmp_path):
 
     bootstrap.check_or_repair_engine(agent, allow_install=True)
     installer.assert_not_called()
+
+
+@pytest.mark.parametrize("stream_status, active_runs", [("ok", 0), ("ok", 1), ("degraded", 1)])
+def test_standalone_health_identifies_store_only_for_direct_desktop_discovery(
+    monkeypatch, tmp_path, stream_status, active_runs
+):
+    from types import SimpleNamespace
+    from urllib.parse import urlparse
+
+    from api import routes
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    monkeypatch.delenv("AMELIA_DESKTOP", raising=False)
+    monkeypatch.setattr(routes, "SESSION_DIR", sessions)
+    monkeypatch.setattr(routes, "_streams_lock_health", lambda: {"status": stream_status})
+    monkeypatch.setattr(routes, "_run_lifecycle_health", lambda: {"active_runs": active_runs})
+    monkeypatch.setattr(routes, "_accept_loop_health", lambda handler: {})
+    monkeypatch.setattr(routes, "j", lambda handler, payload, **kw: (payload, kw.get("status", 200)))
+
+    handler = SimpleNamespace(
+        client_address=("127.0.0.1", 1234),
+        headers={"Host": "127.0.0.1:8787", "X-Amelia-Desktop-Discovery": "1"},
+    )
+    payload, status = routes._handle_health(handler, urlparse("/health"))
+    assert payload["desktop_discovery_sessions"] == str(sessions.resolve())
+    assert payload["active_runs"] == active_runs
+    assert "amelia_desktop" not in payload
+    assert status == (200 if stream_status == "ok" else 503)
+
+    for header in ("Origin", "X-Forwarded-For"):
+        handler.headers[header] = "https://example.com"
+        assert "desktop_discovery_sessions" not in routes._handle_health(handler, urlparse("/health"))[0]
+        del handler.headers[header]
+    handler.client_address = ("192.0.2.1", 1234)
+    assert "desktop_discovery_sessions" not in routes._handle_health(handler, urlparse("/health"))[0]
