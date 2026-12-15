@@ -265,7 +265,7 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
 
 
 @pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "exhausted_checks", "read_then_instructions", "save_instructions", "local_success", "cargo_rerun", "npm_probe",
-    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "npm_color_rerun", "npm_no_color_rerun", "npm_run_script_rerun", "npm_workspaces_failure", "npm_run_script_failure", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "fast_partial", "fast_partial_status", "project_advice", "unbuilt_claim", "markup_only", "unrelated_chat"])
+    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "npm_color_rerun", "npm_no_color_rerun", "npm_run_script_rerun", "npm_workspaces_failure", "npm_run_script_failure", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "fast_partial", "fast_partial_status", "project_advice", "unbuilt_claim", "markup_only", "unrelated_chat", "free_with_history", "free_error"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
@@ -318,6 +318,9 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
         prompt = "Explain how I could build the site. Only give instructions. Do not edit files."
     elif attempt in {"unbuilt_claim", "markup_only"}:
         prompt = "Build and test a three-page site"
+    free = attempt in {"free_with_history", "free_error"}
+    if free:
+        session.estimated_cost = 0.125
     session.active_stream_id = stream_id
     session.pending_user_message = prompt
     session.pending_started_at = 123.0
@@ -341,6 +344,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
 
         def run_conversation(self, **kwargs):
             used.append(self.model)
+            if attempt == "free_error":
+                raise RuntimeError("Local test failure")
             messages = [{"role": "user", "content": prompt, "timestamp": 123.0}]
             if self.model == "vision":
                 assert any(part["type"] == "image_url" for part in kwargs["user_message"])
@@ -385,6 +390,10 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                     return {"messages": messages, "completed": True, "final_response": "Build and tests passed."}
                 if attempt == "project_advice":
                     reply = replies[attempt]
+                    messages.append({"role": "assistant", "content": reply})
+                    return {"messages": messages, "completed": True, "final_response": reply}
+                if attempt == "free_with_history":
+                    reply = "Here is your local reply."
                     messages.append({"role": "assistant", "content": reply})
                     return {"messages": messages, "completed": True, "final_response": reply}
                 if local_success:
@@ -470,20 +479,33 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             pass
 
     monkeypatch.setattr(streaming, "_get_ai_agent", lambda: StubAgent)
-    decisions = [] if local_success or attachments else [(200, {"to": "gpt-6-luna", "rung": "fast"})]
+    decisions = [] if free or local_success or attachments else [(200, {"to": "gpt-6-luna", "rung": "fast"})]
     if climbs:
         decisions.append((200, {"to": "gpt-6.2-sol", "rung": "builder"}))
     with accounts_stub(decisions) as (origin, calls):
         try:
             streaming._run_agent_streaming(
                 session.session_id, prompt, session.model, session.workspace, stream_id,
-                model_provider=session.model_provider, desktop_help=make_help(
+                model_provider=session.model_provider, desktop_help=None if free else make_help(
                     monkeypatch, origin, policy_headers(cap="fast") if fast_refusal or fast_partial else None,
                 ),
                 attachments=attachments,
             )
         finally:
             SESSION_AGENT_CACHE.pop(session.session_id, None)
+    if free:
+        assert calls == []
+        persisted = json.loads((tmp_path / f"{session.session_id}.json").read_text())
+        assert persisted["estimated_cost"] == pytest.approx(0.125)
+        for row in persisted["messages"]:
+            assert "_desktopRunId" not in row
+            assert "paid_help_cents" not in row
+        if attempt == "free_with_history":
+            done = next(payload for event, payload in q.queue if event == "done")
+            assert done["usage"]["estimated_cost"] is None
+        else:
+            assert any(event in {"error", "apperror"} for event, _ in q.queue)
+        return
     for event, payload in q.queue:
         if event == "metering":
             usage = payload.get("usage", payload)
@@ -733,6 +755,28 @@ def test_late_receipt_updates_only_its_run_and_counts_once(monkeypatch):
     assert len(saves) == 1
 
 
+def test_public_turn_cannot_dispatch_without_receipt_reconciliation(monkeypatch):
+    from api import desktop_paid_help
+
+    monkeypatch.setattr(
+        desktop_paid_help, "request_paid_help",
+        lambda *_: pytest.fail("Paid relay enabled without receipt reconciliation"),
+    )
+    assert desktop_paid_help.request_reconcilable_paid_help(policy_headers(), {}) is None
+
+
+def test_free_stop_leaves_receipt_untouched():
+    from types import SimpleNamespace
+
+    from api.streaming import _apply_desktop_receipt
+
+    row = {"role": "assistant", "content": "Stopped"}
+    session = SimpleNamespace(messages=[row], estimated_cost=0.125)
+    _apply_desktop_receipt(session, row, "free-stop", None)
+    assert row == {"role": "assistant", "content": "Stopped"}
+    assert session.estimated_cost == 0.125
+
+
 def test_public_turn_cannot_dispatch_paid_help(monkeypatch):
     from types import SimpleNamespace
 
@@ -742,6 +786,7 @@ def test_public_turn_cannot_dispatch_paid_help(monkeypatch):
         pytest.fail("The public desktop route accessed the paid-help factory")
 
     monkeypatch.setattr(desktop_paid_help, "request_reconcilable_paid_help", paid_factory)
+    monkeypatch.setattr(desktop_paid_help, "request_paid_help", paid_factory)
     monkeypatch.setenv("AMELIA_DESKTOP", "1")
     session = SimpleNamespace(model="coding:7b", project_id="project")
     monkeypatch.setattr(routes, "_agent_runtime_barrier_response", lambda **_: None)
@@ -755,13 +800,30 @@ def test_public_turn_cannot_dispatch_paid_help(monkeypatch):
     monkeypatch.setattr(routes, "bad", lambda _, message, status=400: (status, message))
     monkeypatch.setattr(local_runtimes, "detect", lambda: [])
     starts = []
-    monkeypatch.setattr(routes, "_start_run", lambda *_, **kwargs: starts.append(kwargs))
+    def start(*_, **kwargs):
+        starts.append(kwargs)
+        return {"stream_id": "free"}
+
+    monkeypatch.setattr(routes, "_start_run", start)
+    monkeypatch.setattr(routes, "j", lambda _, payload, status=200: (status, payload))
     response = routes._handle_chat_start(
         SimpleNamespace(headers=policy_headers()),
         {"session_id": "test", "model": "coding:7b", "message": "Build a website"},
     )
     assert response == (400, "Choose a model installed on this computer and try again.")
     assert starts == []
+
+    monkeypatch.setattr(local_runtimes, "detect", lambda: [{
+        "provider": "ollama", "base_url": "http://127.0.0.1:11434/v1", "models": ["coding:7b"],
+    }])
+    response = routes._handle_chat_start(
+        SimpleNamespace(headers=policy_headers()),
+        {"session_id": "test", "model": "coding:7b", "message": "Build a website"},
+    )
+    assert response == (200, {"stream_id": "free"})
+    assert len(starts) == 1
+    assert starts[0]["model_provider"] == "custom:ollama"
+    assert starts[0].get("desktop_help") is None
 
 
 def test_desktop_receipt_moves_to_terminal_row_without_adding_cost_twice():

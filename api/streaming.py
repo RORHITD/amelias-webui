@@ -8954,10 +8954,9 @@ def _record_desktop_check(failures, key, exit_code):
 
 
 def _apply_desktop_receipt(session, message, stream_id, receipt):
-    if message.get("_desktopRunId") != stream_id:
-        message["_desktopRunId"] = stream_id
     if receipt is None:
         return
+    message["_desktopRunId"] = stream_id
     previous = message.get("paid_help_cents", 0)
     for other in session.messages:
         if (isinstance(other, dict) and other is not message
@@ -9347,7 +9346,7 @@ def _run_agent_streaming(
             _usage['last_prompt_tokens'] = _live_prompt_estimate_tokens[0]
 
         if _desktop_local_only:
-            _usage["estimated_cost"] = getattr(_session_obj, "estimated_cost", 0) or 0
+            _usage["estimated_cost"] = 0
             if desktop_help is not None:
                 receipt = desktop_help.receipt()
                 already_saved = sum(
@@ -9355,7 +9354,9 @@ def _run_agent_streaming(
                     for message in getattr(_session_obj, "messages", ())
                     if isinstance(message, dict) and message.get("_desktopRunId") == stream_id
                 )
-                _usage["estimated_cost"] += (receipt["paid_help_cents"] - already_saved) / 100
+                _usage["estimated_cost"] = (getattr(_session_obj, "estimated_cost", 0) or 0) + (
+                    receipt["paid_help_cents"] - already_saved
+                ) / 100
                 _usage["paid_help_receipt_pending"] = receipt["paid_help_receipt_pending"]
         return _usage
 
@@ -11998,8 +11999,6 @@ def _run_agent_streaming(
                             _error_message['provider_details_label'] = 'Interruption details'
                         elif _err_type == 'tool_limit_reached':
                             _error_message['provider_details_label'] = 'Terminal state details'
-                        if _desktop_local_only:
-                            _error_message["_desktopRunId"] = stream_id
                         if desktop_help:
                             _apply_desktop_receipt(s, _error_message, stream_id, desktop_help.receipt())
                         s.messages.append(_error_message)
@@ -12138,7 +12137,7 @@ def _run_agent_streaming(
                 output_tokens = getattr(agent, 'session_completion_tokens', 0) or 0
                 estimated_cost = getattr(agent, 'session_estimated_cost_usd', None)
                 if _desktop_local_only:
-                    estimated_cost = getattr(s, "estimated_cost", 0) or 0
+                    estimated_cost = None
                 cache_read_tokens = getattr(agent, 'session_cache_read_tokens', 0) or 0
                 cache_write_tokens = getattr(agent, 'session_cache_write_tokens', 0) or 0
                 prev_input_tokens = getattr(s, 'input_tokens', 0) or 0
@@ -12261,12 +12260,8 @@ def _run_agent_streaming(
                                 _dm['_firstTokenMs'] = _ttft_ms
                             if _used_model:
                                 _dm['_usedModel'] = _used_model
-                            if _desktop_local_only:
-                                _dm["_desktopRunId"] = stream_id
                             if desktop_help:
                                 _apply_desktop_receipt(s, _dm, stream_id, desktop_help.receipt())
-                            elif _desktop_local_only:
-                                _dm["paid_help_cents"] = 0
                             break
                 # Persist context window data on the session so the context-ring
                 # indicator survives a page reload (#1318). Must run BEFORE
@@ -12882,7 +12877,7 @@ def _run_agent_streaming(
                 meter_stats = meter().get_stats(stream_id)
                 meter_stats['session_id'] = session_id
                 if _desktop_local_only:
-                    meter_stats['usage'] = usage
+                    meter_stats['usage'] = usage if desktop_help else {**usage, 'estimated_cost': 0}
                 meter_stats.setdefault('tps_available', False)
                 meter_stats.setdefault('estimated', False)
                 put('metering', meter_stats)
@@ -13345,8 +13340,6 @@ def _run_agent_streaming(
                     _error_message['provider_details_label'] = 'Cancellation details'
                 elif _exc_type == 'interrupted':
                     _error_message['provider_details_label'] = 'Interruption details'
-                if _desktop_local_only:
-                    _error_message["_desktopRunId"] = stream_id
                 if desktop_help:
                     _apply_desktop_receipt(s, _error_message, stream_id, desktop_help.receipt())
                 s.messages.append(_error_message)
