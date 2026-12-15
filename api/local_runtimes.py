@@ -239,6 +239,7 @@ def _desktop_model_label(model_id):
 
 def desktop_vision_model(route):
     """Read the installed model's declared capability at its own local runtime."""
+    from urllib.parse import urlencode
     from urllib.request import Request
     from api.amelia_bots import _local_model_opener
 
@@ -250,6 +251,9 @@ def desktop_vision_model(route):
         return True
     if provider == "custom:lmstudio":
         req = Request(base.removesuffix("/v1") + "/api/v1/models")
+    elif provider == "custom:mlx":
+        query = urlencode({"model": name, "autoload": "false"})
+        req = Request(base.removesuffix("/v1") + "/props?" + query)
     elif provider == "custom:ollama":
         req = Request(
             base.removesuffix("/v1") + "/api/show",
@@ -268,6 +272,9 @@ def desktop_vision_model(route):
                 and model["capabilities"].get("vision") is True
                 for model in info.get("models", [])
             )
+        if provider == "custom:mlx":
+            modalities = info.get("modalities")
+            return info.get("model_alias") == name and isinstance(modalities, dict) and modalities.get("vision") is True
         caps = info.get("capabilities")
         return isinstance(caps, list) and "vision" in caps and "completion" in caps
     except (OSError, ValueError, AttributeError, TypeError):

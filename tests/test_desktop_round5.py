@@ -265,7 +265,7 @@ def test_jpeg_with_only_marker_bytes_is_rejected():
 
 
 @pytest.mark.parametrize("attempt", ["loop", "repeated_ids", "runtime_lost", "refused_build", "instructions_only", "apologetic_refusal", "failed_checks", "checks_on_fast", "exhausted_checks", "read_then_instructions", "save_instructions", "local_success", "cargo_rerun", "npm_probe",
-    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "fast_partial", "fast_partial_status", "unrelated_chat"])
+    "pnpm_failure", "subdirectory_failure", "copy_instructions", "explicit_photo", "automatic_photo", "compound_rerun", "npm_color_rerun", "npm_no_color_rerun", "npm_run_script_rerun", "npm_workspaces_failure", "npm_run_script_failure", "fast_refusal", "fast_incomplete_refusal", "fast_apologetic_refusal", "fast_partial", "fast_partial_status", "project_advice", "unbuilt_claim", "markup_only", "unrelated_chat"])
 def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path, monkeypatch, attempt):
     from queue import Queue
     from api import local_runtimes, models, streaming
@@ -278,8 +278,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     checks_on_fast = attempt in {"checks_on_fast", "exhausted_checks"}
     climbs = repeat_ids_on_fast or checks_on_fast
     runtime_lost = attempt == "runtime_lost"
-    local_success = attempt in {"local_success", "cargo_rerun", "npm_probe", "compound_rerun", "unrelated_chat"}
-    failed_checks = attempt in {"failed_checks", "pnpm_failure", "subdirectory_failure"}
+    local_success = attempt in {"local_success", "cargo_rerun", "npm_probe", "compound_rerun", "npm_color_rerun", "npm_no_color_rerun", "npm_run_script_rerun", "project_advice", "unrelated_chat"}
+    failed_checks = attempt in {"failed_checks", "pnpm_failure", "subdirectory_failure", "npm_workspaces_failure", "npm_run_script_failure"}
     monkeypatch.setenv("AMELIA_DESKTOP", "1")
     monkeypatch.setattr(models, "SESSION_DIR", tmp_path)
     monkeypatch.setattr(models, "SESSION_INDEX_FILE", tmp_path / "_index.json")
@@ -314,6 +314,10 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     session.project_id = None if attempt == "unrelated_chat" else "test-project"
     stream_id = "desktop-round5-stream"
     prompt = "Say hello" if attempt == "unrelated_chat" else "Build a small website with a blue heading"
+    if attempt == "project_advice":
+        prompt = "Explain how I could build the site. Only give instructions. Do not edit files."
+    elif attempt in {"unbuilt_claim", "markup_only"}:
+        prompt = "Build and test a three-page site"
     session.active_stream_id = stream_id
     session.pending_user_message = prompt
     session.pending_started_at = 123.0
@@ -326,6 +330,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
     class StubAgent:
         def __init__(self, tool_start_callback=None, tool_complete_callback=None, **kwargs):
             self.kwargs = kwargs
+            self.stream = kwargs.get("stream_delta_callback")
             self.model = kwargs["model"]
             self.session_id = kwargs["session_id"]
             self.tool_start_callback = tool_start_callback
@@ -339,8 +344,11 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
             messages = [{"role": "user", "content": prompt, "timestamp": 123.0}]
             if self.model == "vision":
                 assert any(part["type"] == "image_url" for part in kwargs["user_message"])
+                self.write_page()
                 return {"messages": messages, "completed": True, "final_response": "Photo read."}
             if self.model == "coding:7b":
+                if fast_partial:
+                    self.stream("I can't build that.")
                 replies = {
                     "refused_build": "I can't build that.",
                     "fast_refusal": "I can't build that.",
@@ -351,6 +359,9 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                     "instructions_only": "Create index.html and paste this code into it.",
                     "apologetic_refusal": "Sorry, I cannot create websites.",
                     "copy_instructions": "Copy this into index.html to make your page.",
+                    "project_advice": "Here is how you could build it.",
+                    "unbuilt_claim": "Done! I built all three pages.",
+                    "markup_only": "<html></html>",
                 }
                 if attempt == "read_then_instructions":
                     self.tool_start_callback("read", "read_file", {"path": "brief.txt"})
@@ -372,11 +383,18 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                         self.tool_complete_callback(step, "terminal", args, {"exit_code": code})
                     messages.append({"role": "assistant", "content": "Build and tests passed."})
                     return {"messages": messages, "completed": True, "final_response": "Build and tests passed."}
+                if attempt == "project_advice":
+                    reply = replies[attempt]
+                    messages.append({"role": "assistant", "content": reply})
+                    return {"messages": messages, "completed": True, "final_response": reply}
                 if local_success:
                     fail, succeed = {
                         "local_success": ("grep -q x index.html", "pytest"),
                         "cargo_rerun": ("cargo test", "cargo test -q"),
                         "npm_probe": ("npm run env", "npm test"),
+                        "npm_color_rerun": ("npm test", "npm --color=false test"),
+                        "npm_no_color_rerun": ("npm test", "npm test --no-color"),
+                        "npm_run_script_rerun": ("npm test", "npm run-script test"),
                     }[attempt]
                     for step, command, code in [("probe", fail, 1), ("test", succeed, 0)]:
                         self.tool_start_callback(step, "terminal", {"command": command})
@@ -388,6 +406,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 if failed_checks:
                     args = {"command": {
                         "failed_checks": "pytest",
+                        "npm_workspaces_failure": "npm --workspaces test",
+                        "npm_run_script_failure": "npm run-script test",
                         "pnpm_failure": "pnpm test",
                         "subdirectory_failure": "cd web && npm run build && npm test",
                     }[attempt]}
@@ -413,13 +433,17 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 answer = json.load(response)["choices"][0]["message"]
             if fast_partial:
                 partial_result = {"partial": True} if attempt == "fast_partial" else {"status": "partial"}
-                return {**partial_result, "messages": messages, "final_response": "Made one of three pages."}
+                if attempt == "fast_partial":
+                    messages.append({"role": "assistant", "content": "<h1>"})
+                return {**partial_result, "messages": messages, "final_response": "<h1>Home</h1>"}
             if fast_refusal:
                 reply = "Sorry, I'm unable to build this." if attempt == "fast_apologetic_refusal" else "I can't build that."
                 return {"messages": messages, "completed": attempt != "fast_incomplete_refusal", "final_response": reply}
             if checks_on_fast or failed_checks:
                 cmd = {"command": {
                     "pnpm_failure": "pnpm run test",
+                    "npm_workspaces_failure": "npm test --workspaces",
+                    "npm_run_script_failure": "npm test",
                     "subdirectory_failure": "cd web && npm run build --quiet && npm test",
                 }.get(attempt, "pytest -q")}
                 self.tool_start_callback("check-" + self.model, "terminal", cmd)
@@ -433,8 +457,14 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 for n in range(3):
                     self.tool_start_callback(f"tool-{n}", "read_file", {"path": "index.html"})
                 return {"messages": messages, "interrupted": True}
+            self.write_page()
             messages.append(answer)
             return {"messages": messages, "completed": True, "final_response": answer["content"]}
+
+        def write_page(self):
+            args = {"path": "index.html", "content": "<h1>Home</h1>"}
+            self.tool_start_callback("write", "write_file", args)
+            self.tool_complete_callback("write", "write_file", args, {"bytes_written": 13})
 
         def interrupt(self, _message):
             pass
@@ -481,7 +511,8 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
                 "failed_checks": "truncated", "checks_on_fast": "truncated", "exhausted_checks": "truncated",
                 "read_then_instructions": "truncated", "save_instructions": "truncated",
                 "pnpm_failure": "truncated", "subdirectory_failure": "truncated",
-                "copy_instructions": "truncated"}
+                "copy_instructions": "truncated", "npm_workspaces_failure": "truncated",
+                "npm_run_script_failure": "truncated", "unbuilt_claim": "truncated", "markup_only": "truncated"}
     assert [call[0] for call in calls] == [
         "/v1/machines/next-model", "/v1/machines/model",
     ] * (2 if climbs else 1)
@@ -500,7 +531,7 @@ def test_streaming_worker_starts_local_then_finishes_through_paid_relay(tmp_path
         assert "KeyError" not in str(errors[0])
         assert persisted["messages"][-1]["paid_help_cents"] == pytest.approx(1.25)
         if fast_partial:
-            draft = "Made one of three pages."
+            draft = "<h1>Home</h1>"
             assert sum(row.get("content") == draft for row in persisted["messages"]) == 1
             assert draft in str(errors[0])
         return

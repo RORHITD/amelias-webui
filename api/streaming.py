@@ -8833,6 +8833,20 @@ DESKTOP_PAID_HELP_NOTICE: dict[str, str] = {}
 _DESKTOP_PAID_HELP_RUNS = {}
 
 
+def _desktop_build_requested(message):
+    """Require an explicit request to do the work before offering paid build help."""
+    text = str(message or "").strip().lower()
+    if re.search(
+        r"\b(?:only (?:give|provide) instructions|(?:do not|don't|don’t) (?:edit|change|modify|write) (?:any )?files)\b",
+        text,
+    ):
+        return False
+    return bool(re.match(
+        r"(?:(?:please|(?:can|could|would) you)\s+)*(?:build|implement|create|fix|update|edit|modify|add|remove|refactor|test|run)\b",
+        text,
+    ))
+
+
 def _desktop_check_key(command, workdir=None):
     """Match common build checks across quiet and verbose reruns."""
     try:
@@ -8883,8 +8897,10 @@ def _desktop_check_key(command, workdir=None):
             if option == "--loglevel":
                 if not equals:
                     next(options, None)
-            elif word in {"-s", "--silent"}:
+            elif option in {"--color", "--no-color"} or word in {"-s", "--silent"}:
                 continue
+            elif option in {"--workspaces", "--no-workspaces", "--include-workspace-root", "--no-include-workspace-root"}:
+                targets.append(word)
             elif option in {"--prefix", "--workspace", "-w"}:
                 value = value if equals else next(options, None)
                 if not value:
@@ -8894,7 +8910,7 @@ def _desktop_check_key(command, workdir=None):
                 else:
                     targets.append("--workspace=" + value)
             else:
-                operation.append(word)
+                operation.append("run" if len(operation) == 1 and word == "run-script" else word)
         words = [*operation, *targets, *words[separator:]]
     if words[0] in {"npm", "pnpm", "yarn", "bun"}:
         while words[1:2] and words[1] in {"--silent", "--quiet", "--verbose", "-q", "-v"}:
@@ -9478,7 +9494,9 @@ def _run_agent_streaming(
         # in the outer finally next to _clear_thread_env().
         _turn_session_identity_tokens = _set_turn_session_identity(session_id)
         s = get_session(session_id)
-        if desktop_help is not None and not getattr(s, "project_id", None):
+        if desktop_help is not None and (
+            not getattr(s, "project_id", None) or not _desktop_build_requested(msg_text)
+        ):
             desktop_help = None
             with STREAMS_LOCK:
                 _DESKTOP_PAID_HELP_RUNS.pop(stream_id, None)
@@ -9801,6 +9819,7 @@ def _run_agent_streaming(
             _live_tool_calls = []  # tool progress fallback when final messages omit tool IDs
             _desktop_tool_results = {}
             _desktop_command_failures = {}
+            _desktop_execution_observed = False
 
             # Throttle: emit metering events at most every 100 ms so the per-message
             # TPS label feels live during fast token streams without flooding SSE.
@@ -10263,6 +10282,7 @@ def _run_agent_streaming(
                     logger.debug('Failed to update live prompt estimate on tool start', exc_info=True)
 
             def on_tool_complete(tool_call_id, name, args, function_result):
+                nonlocal _desktop_execution_observed
                 try:
                     _record_live_tool_complete(tool_call_id, name, function_result)
                     if tool_call_id and tool_call_id not in _live_tool_event_complete_ids:
@@ -10277,9 +10297,14 @@ def _run_agent_streaming(
                                 if desktop_help is not None:
                                     from api.desktop_paid_help import continued_tool_result
                                     _desktop_tool_results[tool_call_id] = continued_tool_result(function_result)
-                                    if name == "terminal":
-                                        try:
-                                            result = json.loads(function_result) if isinstance(function_result, str) else function_result
+                                    try:
+                                        result = json.loads(function_result) if isinstance(function_result, str) else function_result
+                                        if isinstance(result, dict) and name in {"write_file", "patch"}:
+                                            if not result.get("error") and (
+                                                result.get("success") is True or result.get("bytes_written", 0)
+                                            ):
+                                                _desktop_execution_observed = True
+                                        if name == "terminal":
                                             command = json.loads(args) if isinstance(args, str) else args
                                             if isinstance(result, dict) and isinstance(command, dict):
                                                 exit_code = result.get("exit_code")
@@ -10289,8 +10314,10 @@ def _run_agent_streaming(
                                                         command_text, command.get("workdir"),
                                                     )
                                                     _record_desktop_check(_desktop_command_failures, check_key, exit_code)
-                                        except (ValueError, TypeError):
-                                            pass
+                                                    if check_key and exit_code == 0:
+                                                        _desktop_execution_observed = True
+                                    except (ValueError, TypeError):
+                                        pass
                                     if len(_desktop_tool_results) > 10:
                                         del _desktop_tool_results[next(iter(_desktop_tool_results))]
                                 break
@@ -11172,7 +11199,8 @@ def _run_agent_streaming(
                 _local_draft = [""]
 
                 def _run_paid(route, continuation):
-                    nonlocal _loop_detected, agent
+                    nonlocal _desktop_execution_observed, _loop_detected, agent
+                    _desktop_execution_observed = False
                     _loop_detector.reset()
                     _live_tool_event_start_ids.clear()
                     _live_tool_event_complete_ids.clear()
@@ -11190,6 +11218,11 @@ def _run_agent_streaming(
                     with STREAMS_LOCK:
                         if cancel_event.is_set():
                             return {"interrupted": True}
+                        # Terminal snapshots belong to the current attempt.
+                        if stream_id in STREAM_PARTIAL_TEXT:
+                            STREAM_PARTIAL_TEXT[stream_id] = ""
+                        if stream_id in STREAM_REASONING_TEXT:
+                            STREAM_REASONING_TEXT[stream_id] = ""
                         agent = replacement
                         AGENT_INSTANCES[stream_id] = agent
                     from api.helpers import _redact_text
@@ -11241,6 +11274,9 @@ def _run_agent_streaming(
                         if re.search(r"\bpaste (?:it|this|the code) into\b", reply) or re.match(r"(?:here(?: is|'s|’s) how you could |(?:sorry, )?i (?:cannot|can't|can’t) |(?:create|edit|open) .+\band (?:paste|add|replace)\b|save (?:the following|this code) as\b|copy (?:this|the following)(?: code)? into\b)", reply):
                             return {**result, "completed": False, "_desktop_build_incomplete": True,
                                     "error": "The model did not carry out the build."}
+                    if not _desktop_execution_observed:
+                        return {**result, "completed": False, "_desktop_build_incomplete": True,
+                                "error": "The model did not carry out the build."}
                     return result
 
                 def _run_local():
@@ -11907,24 +11943,30 @@ def _run_agent_streaming(
                         s.pending_started_at = None
                         s.pending_user_source = None
                         try:
-                            _snapshot_and_append_partial_on_error(
+                            streamed_partial = _snapshot_and_append_partial_on_error(
                                 s,
                                 stream_id,
                                 active_turn_identity=_active_turn_identity,
                             )
                             retained_partial = _append_result_partial_on_error(
                                 s,
-                                result,
+                                {**result, "partial": True}
+                                if result.get("_desktop_build_incomplete") and result.get("status") == "partial"
+                                else result,
                                 _result_partial_pre_call_context,
                                 msg_text,
                                 active_turn_identity=_active_turn_identity,
                             )
-                            if result.get("_desktop_build_incomplete") and retained_partial is None:
+                            if result.get("_desktop_build_incomplete"):
                                 draft = result.get("final_response")
                                 if isinstance(draft, str) and (partial := _build_partial_message(draft, None, None)):
-                                    _upsert_current_turn_partial(
-                                        s.messages, partial, active_turn_identity=_active_turn_identity,
-                                    )
+                                    saved_partial = retained_partial or streamed_partial
+                                    if saved_partial is None:
+                                        _upsert_current_turn_partial(
+                                            s.messages, partial, active_turn_identity=_active_turn_identity,
+                                        )
+                                    elif not str(saved_partial.get("content") or "").startswith(partial["content"]):
+                                        saved_partial["content"] = partial["content"]
                         except Exception:
                             logger.debug("Failed to snapshot partials on error for %s", stream_id, exc_info=True)
                         _error_content = (

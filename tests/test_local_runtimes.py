@@ -399,3 +399,25 @@ def test_lm_studio_vision_requires_an_exact_installed_model(monkeypatch):
     provider, base = "custom:lmstudio", "http://127.0.0.1:1234/v1"
     assert local_runtimes.desktop_vision_model(("model/photo", provider, base))
     assert not local_runtimes.desktop_vision_model(("photo", provider, base))
+
+
+@pytest.mark.parametrize("alias,vision,expected", [
+    ("local/reader", True, True),
+    ("other", True, False),
+    ("local/reader", False, False),
+    ("local/reader", None, False),
+])
+def test_port_8080_vision_uses_the_selected_models_properties(monkeypatch, alias, vision, expected):
+    import io
+    import json
+    from api import amelia_bots, local_runtimes
+
+    def open_props(request, *, timeout):
+        assert request.full_url == "http://127.0.0.1:8080/props?model=local%2Freader&autoload=false"
+        return io.BytesIO(json.dumps({"model_alias": alias, "modalities": {"vision": vision}}).encode())
+
+    monkeypatch.delenv("AMELIA_VISION_MODELS", raising=False)
+    monkeypatch.setattr(amelia_bots._local_model_opener, "open", open_props)
+    assert local_runtimes.desktop_vision_model(
+        ("local/reader", "custom:mlx", "http://127.0.0.1:8080/v1")
+    ) is expected
