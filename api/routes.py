@@ -12652,18 +12652,12 @@ def _handle_health(handler, parsed):
         payload["desktop_attachment_limits"] = limits
         payload["amelia_desktop"] = 1
         payload["desktop_revision"] = os.environ.get("AMELIA_DESKTOP_BUNDLE_REVISION", "")
-    # Only direct local desktop discovery needs to compare conversation stores.
-    # Keep the path out of public health responses and browser cross-origin requests.
-    headers = getattr(handler, "headers", {})
-    if (
-        getattr(handler, "client_address", ("",))[0] in {"127.0.0.1", "::1"}
-        and headers.get("X-Amelia-Desktop-Discovery") == "1"
-        and not any(headers.get(name) for name in (
-            "Origin", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP"
-        ))
-        and headers.get("Host", "").split(":")[0] == "127.0.0.1"
-    ):
-        payload["desktop_discovery_sessions"] = str(SESSION_DIR.resolve())
+        # The desktop app uses only a server proving its revision AND its
+        # conversation folder. The folder is named by the random label the app
+        # keeps inside it, so no path is ever reported.
+        from api.desktop_session import desktop_store_label
+
+        payload["desktop_store"] = desktop_store_label(SESSION_DIR)
     if "oldest_run_age_seconds" in run_check:
         payload["oldest_run_age_seconds"] = run_check["oldest_run_age_seconds"]
     if "idle_seconds_since_last_run" in run_check:

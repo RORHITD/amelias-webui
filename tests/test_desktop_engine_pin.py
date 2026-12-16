@@ -78,9 +78,12 @@ def test_untested_engine_override_still_skips_repair(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("stream_status, active_runs", [("ok", 0), ("ok", 1), ("degraded", 1)])
-def test_standalone_health_identifies_store_only_for_direct_desktop_discovery(
+def test_desktop_health_names_its_folder_by_label_only(
     monkeypatch, tmp_path, stream_status, active_runs
 ):
+    """The desktop app binds to revision AND conversation folder (review
+    desktop4 r4 #2). The folder is reported only as the app's random label:
+    aliases agree, other folders differ, and no path ever leaves the server."""
     from types import SimpleNamespace
     from urllib.parse import urlparse
 
@@ -88,26 +91,41 @@ def test_standalone_health_identifies_store_only_for_direct_desktop_discovery(
 
     sessions = tmp_path / "sessions"
     sessions.mkdir()
-    monkeypatch.delenv("AMELIA_DESKTOP", raising=False)
-    monkeypatch.setattr(routes, "SESSION_DIR", sessions)
+    alias = tmp_path / "alias"
+    alias.symlink_to(sessions, target_is_directory=True)
+    other = tmp_path / "other"
+    other.mkdir()
+    (other / ".desktop-store-id").write_text("b" * 32)
     monkeypatch.setattr(routes, "_streams_lock_health", lambda: {"status": stream_status})
     monkeypatch.setattr(routes, "_run_lifecycle_health", lambda: {"active_runs": active_runs})
     monkeypatch.setattr(routes, "_accept_loop_health", lambda handler: {})
     monkeypatch.setattr(routes, "j", lambda handler, payload, **kw: (payload, kw.get("status", 200)))
-
     handler = SimpleNamespace(
         client_address=("127.0.0.1", 1234),
         headers={"Host": "127.0.0.1:8787", "X-Amelia-Desktop-Discovery": "1"},
     )
-    payload, status = routes._handle_health(handler, urlparse("/health"))
-    assert payload["desktop_discovery_sessions"] == str(sessions.resolve())
+
+    def health(folder):
+        monkeypatch.setattr(routes, "SESSION_DIR", folder)
+        return routes._handle_health(handler, urlparse("/health"))
+
+    monkeypatch.delenv("AMELIA_DESKTOP", raising=False)
+    payload, status = health(sessions)
+    assert "amelia_desktop" not in payload and "desktop_store" not in payload
     assert payload["active_runs"] == active_runs
-    assert "amelia_desktop" not in payload
     assert status == (200 if stream_status == "ok" else 503)
 
-    for header in ("Origin", "X-Forwarded-For"):
-        handler.headers[header] = "https://example.com"
-        assert "desktop_discovery_sessions" not in routes._handle_health(handler, urlparse("/health"))[0]
-        del handler.headers[header]
-    handler.client_address = ("192.0.2.1", 1234)
-    assert "desktop_discovery_sessions" not in routes._handle_health(handler, urlparse("/health"))[0]
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    monkeypatch.setenv("AMELIA_DESKTOP_BUNDLE_REVISION", "f" * 40)
+    assert health(sessions)[0]["desktop_store"] == ""  # no label yet: matches nothing
+    (sessions / ".desktop-store-id").write_text("a" * 32 + "\n")
+    payload, status = health(sessions)
+    assert payload["desktop_store"] == "a" * 32
+    assert payload["desktop_revision"] == "f" * 40
+    assert status == (200 if stream_status == "ok" else 503)
+    assert health(alias)[0]["desktop_store"] == "a" * 32
+    assert health(other)[0]["desktop_store"] == "b" * 32
+    (other / ".desktop-store-id").write_text("not a label")
+    assert health(other)[0]["desktop_store"] == ""
+    text = str(health(sessions)[0])
+    assert str(tmp_path) not in text and "desktop_discovery_sessions" not in text

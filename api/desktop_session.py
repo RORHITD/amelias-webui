@@ -79,3 +79,20 @@ def conversation_history(messages):
         history.append({"role": role, "content": content})
         left -= len(content)
     return history[::-1]
+
+
+_STORE_LABEL = re.compile(r"[0-9a-f]{32}")
+
+
+def desktop_store_label(sessions):
+    """The desktop app's random label for this conversation folder, or ''.
+
+    Read on every call: the desktop app creates it (sessions/.desktop-store-id)
+    and compares it with what this server reports, so two spellings of one
+    folder agree and two different folders never do.
+    """
+    try:
+        value = (Path(sessions) / ".desktop-store-id").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+    return value if _STORE_LABEL.fullmatch(value) else ""
