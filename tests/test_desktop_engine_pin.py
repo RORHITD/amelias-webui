@@ -48,23 +48,32 @@ def test_old_engine_repair_requires_a_managed_checkout_and_install_permission(
 
 
 def test_conversation_lock_prevents_recovery_until_the_owner_exits(monkeypatch, tmp_path):
+    """server.main() takes the folder's lock before recovery or anything
+    else, and exits 75 having called nothing when another holder has it."""
     import server
+    from api import conversation_lock
 
-    sessions = tmp_path / "sessions"
+    sessions = (tmp_path / "sessions").resolve()
     sessions.mkdir()
-    alias = tmp_path / "alias"
-    alias.symlink_to(sessions, target_is_directory=True)
-    monkeypatch.setattr(server, "SESSION_DIR", alias)
+    monkeypatch.setattr(server, "SESSION_DIR", sessions)
     serve = Mock()
     monkeypatch.setattr(server, "_serve", serve)
+    monkeypatch.setattr(conversation_lock, "watch", lambda held: None)
+    real_hold = conversation_lock.hold
+    monkeypatch.setattr(conversation_lock, "hold", lambda directory: real_hold(directory, wait=0.2))
 
-    with server._lock_conversations(sessions):
-        with pytest.raises(RuntimeError, match="Another server"):
+    other = real_hold(sessions)
+    try:
+        with pytest.raises(SystemExit) as refused:
             server.main()
+        assert refused.value.code == conversation_lock.IN_USE_EXIT
         serve.assert_not_called()
+    finally:
+        other.close()
 
     server.main()
-    serve.assert_called_once_with()
+    serve.assert_called_once()
+
 
 def test_untested_engine_override_still_skips_repair(monkeypatch, tmp_path):
     agent = tmp_path / "agent"
@@ -94,7 +103,6 @@ def test_desktop_health_names_its_folder_by_label_only(
     valid only in the folder it was made for: aliases agree, copies and other
     folders never do (review redesign r1 #3), and no path ever leaves the
     server, whatever the request looks like (review redesign r1 #11)."""
-    import shutil
     from types import SimpleNamespace
     from urllib.parse import urlparse
 
@@ -127,6 +135,22 @@ def test_desktop_health_names_its_folder_by_label_only(
     monkeypatch.setenv("AMELIA_DESKTOP_BUNDLE_REVISION", "f" * 40)
     assert health(sessions)[0]["desktop_store"] == ""  # no label yet: matches nothing
     _label_file(sessions, "a" * 32)
+    # Handover r4: only a process holding the folder's lock names it.
+    assert health(sessions)[0]["desktop_store"] == "", "not held: no label"
+    from api import conversation_lock
+
+    held = conversation_lock.hold(sessions.resolve())
+    request_close = held.close
+    try:
+        _health_checks_while_held(health, sessions, alias, tmp_path, stream_status)
+    finally:
+        request_close()
+    assert health(sessions)[0]["desktop_store"] == "", "released: no label"
+
+
+def _health_checks_while_held(health, sessions, alias, tmp_path, stream_status):
+    import shutil
+
     payload, status = health(sessions)
     assert payload["desktop_store"] == "a" * 32
     assert payload["desktop_revision"] == "f" * 40

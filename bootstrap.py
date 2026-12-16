@@ -519,7 +519,13 @@ def _health_ok(url: str, verify: bool = True) -> bool:
         return False
 
 
-def wait_for_health(url: str, timeout: float = 25.0) -> str:
+# server.py exits with this when another server holds the conversation
+# folder (api/conversation_lock.IN_USE_EXIT; not imported, bootstrap runs
+# before the server's own dependencies are known to be installed).
+FOLDER_IN_USE_EXIT = 75
+
+
+def wait_for_health(url: str, timeout: float = 25.0, stop=None) -> str:
     """Poll /health until the server answers ok or the timeout elapses.
 
     Returns the scheme that actually answered ("https" or "http") on success,
@@ -553,6 +559,9 @@ def wait_for_health(url: str, timeout: float = 25.0) -> str:
     http_url = f"http://{authority}{path}"
     warned = False
     while time.time() < deadline:
+        if stop is not None and stop():
+            # The server exited: nothing will answer.
+            return ""
         if not https:
             if _health_ok(http_url, verify=True):
                 return "http"
@@ -599,16 +608,6 @@ def parse_args() -> argparse.Namespace:
         "--skip-agent-install",
         action="store_true",
         help="Fail instead of attempting the official Hermes installer.",
-    )
-    parser.add_argument(
-        "--prepare-only",
-        action="store_true",
-        help=(
-            "Install or repair the engine and the server's requirements, then "
-            "exit without starting the server. The desktop app runs this first "
-            "and looks again for another server using the same conversations "
-            "before it starts one, because setup can take minutes."
-        ),
     )
     parser.add_argument(
         "--foreground",
@@ -705,9 +704,6 @@ def main() -> int:
     check_or_repair_engine(agent_dir, allow_install=not args.skip_agent_install)
 
     python_exe = ensure_python_has_webui_deps(discover_launcher_python(agent_dir), agent_dir)
-    if args.prepare_only:
-        info("Engine and requirements are ready; not starting the server (--prepare-only).")
-        return 0
     state_dir = Path(
         os.getenv("HERMES_WEBUI_STATE_DIR")
         or Path(os.getenv("HERMES_HOME") or (Path.home() / ".hermes")) / "webui"
@@ -813,7 +809,13 @@ def main() -> int:
         )
 
     health_url = f"{scheme}://{args.host}:{args.port}/health"
-    healthy_scheme = wait_for_health(health_url)
+    healthy_scheme = wait_for_health(health_url, stop=lambda: proc.poll() is not None)
+    if not healthy_scheme and proc.poll() == FOLDER_IN_USE_EXIT:
+        # The server wrote nothing: another one holds these conversations.
+        raise RuntimeError(
+            "Another copy of Amelia is using these conversations. "
+            "Close it, or restart your computer, then try again."
+        )
     if not healthy_scheme:
         raise RuntimeError(
             f"Web UI did not become healthy at {health_url}. "

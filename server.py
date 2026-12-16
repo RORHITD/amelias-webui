@@ -544,35 +544,23 @@ def _abort_if_already_serving(host: str, port: int) -> None:
         pass
 
 
-def _lock_conversations(directory):
-    """Keep an exclusive lock on the conversation directory for this process."""
-    directory.mkdir(parents=True, exist_ok=True)
-    lock = (directory / ".server.lock").open("a+b")
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        lock.close()
-        raise RuntimeError(
-            "Another server may be using these conversations. "
-            "Wait for its work to finish, close that server, and retry setup."
-        ) from exc
-    return lock
-
-
 def main() -> None:
-    with _lock_conversations(SESSION_DIR):
-        _serve()
+    # Before anything else: recovery, the index rebuild and binding all wait
+    # until this process holds the conversation folder. A server that cannot
+    # take it writes nothing and exits (api/conversation_lock.py).
+    from api import conversation_lock
+
+    try:
+        held = conversation_lock.hold(SESSION_DIR)
+    except conversation_lock.FolderInUse as exc:
+        print(f'[!!] {exc}', flush=True)
+        sys.exit(conversation_lock.IN_USE_EXIT)
+    with held:
+        conversation_lock.watch(held)
+        _serve(held)
 
 
-def _serve() -> None:
+def _serve(held=None) -> None:
     from api.config import print_startup_config, verify_hermes_imports, _HERMES_FOUND
 
     _ignore_sigpipe()
@@ -698,6 +686,9 @@ def _serve() -> None:
 
     _abort_if_already_serving(HOST, PORT)
     httpd = QuietHTTPServer((HOST, PORT), Handler)
+    if held is not None:
+        # Where to find this server, valid only while it holds the folder.
+        held.publish(HOST, httpd.server_address[1])
 
     from api.config import TLS_ENABLED, TLS_CERT, TLS_KEY
     scheme = 'https' if TLS_ENABLED else 'http'

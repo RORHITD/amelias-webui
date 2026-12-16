@@ -83,7 +83,10 @@ STATE_DIR = (
     .resolve()
 )
 
-SESSION_DIR = STATE_DIR / "sessions"
+# Resolved once, through every link including `sessions` itself: the server
+# locks this real folder at start (api/conversation_lock.py) and every read,
+# write and index below goes to it, never to wherever a link points later.
+SESSION_DIR = (STATE_DIR / "sessions").resolve()
 WORKSPACES_FILE = STATE_DIR / "workspaces.json"
 SESSION_INDEX_FILE = SESSION_DIR / "_index.json"
 SETTINGS_FILE = STATE_DIR / "settings.json"

@@ -269,26 +269,44 @@ class TestMainForegroundRouting:
         assert len(popen_calls) == 1, "Default path should call subprocess.Popen exactly once"
         assert len(execv_calls) == 0, "Default path must NOT call os.execv"
 
-    def test_prepare_only_sets_up_and_starts_nothing(self, stub_main_dependencies, clean_env, monkeypatch, tmp_path):
-        """Desktop 0.2.7 review r2 #1: setup can take minutes, so the desktop
-        app prepares first, looks again for another server using the same
-        conversations, and only then starts one. --prepare-only runs the
-        engine checks and repair, then exits without starting a server,
-        creating the state folder, or writing anything into it."""
-        bs = stub_main_dependencies
-        state = tmp_path / "prepare-state"
-        monkeypatch.setenv("HERMES_WEBUI_STATE_DIR", str(state))
-        monkeypatch.setattr(sys, "argv", ["bootstrap.py", "--no-browser", "--prepare-only", "8790"])
-        checked = []
-        monkeypatch.setattr(bs, "check_or_repair_engine", lambda agent_dir, **kw: checked.append(kw))
-        started = []
-        monkeypatch.setattr(os, "execv", lambda *a: started.append(a))
-        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: started.append(a))
-        assert bs.main() == 0
-        assert checked == [{"allow_install": True}], "the engine is checked and repaired"
-        assert started == [], "no server is started"
-        assert not state.exists(), "nothing is written to the conversation side"
-        assert "HERMES_WEBUI_PORT" not in os.environ
+    def test_bootstrap_reports_a_folder_in_use_at_once(self, clean_env, monkeypatch, tmp_path):
+        """Desktop 0.2.7 handover r4: a server that finds its conversation
+        folder held by another exits 75 having written nothing. bootstrap
+        stops waiting as soon as the server exits and says so plainly,
+        instead of waiting out the health timeout."""
+        import time
+
+        import bootstrap as bs
+        monkeypatch.setattr(bs, "ensure_supported_platform", lambda: None)
+        monkeypatch.setattr(bs, "discover_agent_dir", lambda: tmp_path / "agent")
+        monkeypatch.setattr(bs, "hermes_command_exists", lambda: True)
+        monkeypatch.setattr(bs, "check_or_repair_engine", lambda *a, **kw: None)
+        monkeypatch.setattr(bs, "discover_launcher_python", lambda *a: sys.executable)
+        monkeypatch.setattr(bs, "ensure_python_has_webui_deps", lambda *a, **kw: a[0])
+        (tmp_path / "agent").mkdir()
+        monkeypatch.setenv("HERMES_WEBUI_STATE_DIR", str(tmp_path / "state"))
+        # Nothing listens on this port: only the exited server can end the wait.
+        monkeypatch.setattr(sys, "argv", ["bootstrap.py", "--no-browser", "18791"])
+
+        class ExitedPopen:
+            pid = 4242
+            def __init__(self, *args, **kwargs):
+                pass
+            def poll(self):
+                return bs.FOLDER_IN_USE_EXIT
+
+        monkeypatch.setattr(subprocess, "Popen", ExitedPopen)
+        started = time.monotonic()
+        with pytest.raises(RuntimeError, match="Another copy of Amelia is using these conversations"):
+            bs.main()
+        assert time.monotonic() - started < 5, "bootstrap must not wait out the health timeout"
+
+    def test_prepare_only_is_gone(self):
+        """The separate preparation pass existed only so the desktop app
+        could look for other servers again after setup. The server's own
+        folder lock replaced that, so the option is gone."""
+        import bootstrap as bs
+        assert "--prepare-only" not in open(bs.__file__, encoding="utf-8").read()
 
     def test_foreground_flag_uses_execv(self, stub_main_dependencies, clean_env, monkeypatch):
         bs = stub_main_dependencies

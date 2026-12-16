@@ -12654,10 +12654,12 @@ def _handle_health(handler, parsed):
         payload["desktop_revision"] = os.environ.get("AMELIA_DESKTOP_BUNDLE_REVISION", "")
         # The desktop app uses only a server proving its revision AND its
         # conversation folder. The folder is named by the random label the app
-        # keeps inside it, so no path is ever reported.
+        # keeps inside it, so no path is ever reported, and only while this
+        # process holds that folder's lock (api/conversation_lock.py).
+        from api.conversation_lock import held_here
         from api.desktop_session import desktop_store_label
 
-        payload["desktop_store"] = desktop_store_label(SESSION_DIR)
+        payload["desktop_store"] = desktop_store_label(SESSION_DIR) if held_here() else ""
     if "oldest_run_age_seconds" in run_check:
         payload["oldest_run_age_seconds"] = run_check["oldest_run_age_seconds"]
     if "idle_seconds_since_last_run" in run_check:
