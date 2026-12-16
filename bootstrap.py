@@ -601,6 +601,16 @@ def parse_args() -> argparse.Namespace:
         help="Fail instead of attempting the official Hermes installer.",
     )
     parser.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help=(
+            "Install or repair the engine and the server's requirements, then "
+            "exit without starting the server. The desktop app runs this first "
+            "and looks again for another server using the same conversations "
+            "before it starts one, because setup can take minutes."
+        ),
+    )
+    parser.add_argument(
         "--foreground",
         action="store_true",
         help=(
@@ -695,6 +705,9 @@ def main() -> int:
     check_or_repair_engine(agent_dir, allow_install=not args.skip_agent_install)
 
     python_exe = ensure_python_has_webui_deps(discover_launcher_python(agent_dir), agent_dir)
+    if args.prepare_only:
+        info("Engine and requirements are ready; not starting the server (--prepare-only).")
+        return 0
     state_dir = Path(
         os.getenv("HERMES_WEBUI_STATE_DIR")
         or Path(os.getenv("HERMES_HOME") or (Path.home() / ".hermes")) / "webui"

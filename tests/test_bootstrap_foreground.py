@@ -269,6 +269,27 @@ class TestMainForegroundRouting:
         assert len(popen_calls) == 1, "Default path should call subprocess.Popen exactly once"
         assert len(execv_calls) == 0, "Default path must NOT call os.execv"
 
+    def test_prepare_only_sets_up_and_starts_nothing(self, stub_main_dependencies, clean_env, monkeypatch, tmp_path):
+        """Desktop 0.2.7 review r2 #1: setup can take minutes, so the desktop
+        app prepares first, looks again for another server using the same
+        conversations, and only then starts one. --prepare-only runs the
+        engine checks and repair, then exits without starting a server,
+        creating the state folder, or writing anything into it."""
+        bs = stub_main_dependencies
+        state = tmp_path / "prepare-state"
+        monkeypatch.setenv("HERMES_WEBUI_STATE_DIR", str(state))
+        monkeypatch.setattr(sys, "argv", ["bootstrap.py", "--no-browser", "--prepare-only", "8790"])
+        checked = []
+        monkeypatch.setattr(bs, "check_or_repair_engine", lambda agent_dir, **kw: checked.append(kw))
+        started = []
+        monkeypatch.setattr(os, "execv", lambda *a: started.append(a))
+        monkeypatch.setattr(subprocess, "Popen", lambda *a, **kw: started.append(a))
+        assert bs.main() == 0
+        assert checked == [{"allow_install": True}], "the engine is checked and repaired"
+        assert started == [], "no server is started"
+        assert not state.exists(), "nothing is written to the conversation side"
+        assert "HERMES_WEBUI_PORT" not in os.environ
+
     def test_foreground_flag_uses_execv(self, stub_main_dependencies, clean_env, monkeypatch):
         bs = stub_main_dependencies
         monkeypatch.setattr(sys, "argv", ["bootstrap.py", "--foreground"])

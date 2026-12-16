@@ -1,3 +1,4 @@
+import os
 import subprocess
 from unittest.mock import Mock
 
@@ -81,7 +82,7 @@ def _label_file(folder, label, made_for=None):
     from api.desktop_session import folder_identity
 
     identity = made_for or folder_identity(folder)
-    (folder / ".desktop-store-id").write_text(f"{label}\n{identity}\n")
+    (folder / ".desktop-store-id").write_bytes(f"{label}\n{identity}\n".encode())
 
 
 @pytest.mark.parametrize("stream_status, active_runs", [("ok", 0), ("ok", 1), ("degraded", 1)])
@@ -159,3 +160,50 @@ def test_desktop_health_names_its_folder_by_label_only(
         text = str(health(sessions, **request)[0])
         assert str(tmp_path) not in text and str(sessions.resolve()) not in text, request
         assert "desktop_discovery_sessions" not in text, request
+
+
+def test_label_file_format_is_exact_and_matches_the_desktop_reader(tmp_path):
+    """Review r2 #8: a valid label with a third line `café` was kept by the
+    desktop app and refused by the server, so a healthy current server looked
+    like an earlier version forever. Both readers now accept exactly
+    `<32 lowercase hex>\\n<identity>\\n` in at most 256 ASCII bytes, and refuse
+    everything else the same way (amelia_connector::store::parse_label)."""
+    from api.desktop_session import desktop_store_label, folder_identity, parse_store_label
+
+    sessions = tmp_path / "sessions"
+    sessions.mkdir()
+    good = f"{'a' * 32}\n{folder_identity(sessions)}\n".encode()
+    (sessions / ".desktop-store-id").write_bytes(good)
+    assert desktop_store_label(sessions) == "a" * 32
+    for damaged in (
+        good + "café\n".encode(),
+        good + b"extra\n",
+        good.replace(b"\n", b"\r\n"),
+        good[:-1],
+        good + b" " * 300,
+        good.upper(),
+        b"a" * 32 + b"\n\n",
+    ):
+        (sessions / ".desktop-store-id").write_bytes(damaged)
+        assert desktop_store_label(sessions) == "", damaged
+    assert parse_store_label(good) == ("a" * 32, folder_identity(sessions))
+    assert parse_store_label(b"a" * 32 + b"\nu:1 2\n") is None, "no spaces in an identity"
+
+
+def test_windows_identity_is_volume_and_file_id_not_creation_time(monkeypatch, tmp_path):
+    """Review r2 #4: on Windows the label was bound to the creation time
+    alone, so a copy restored with its timestamps kept the original's label.
+    The Windows identity is the volume serial and file ID; on a Windows
+    machine both readers are compared by the desktop test
+    store::tests::the_app_and_the_server_agree_on_a_folder_identity_and_label."""
+    import inspect
+
+    from api import desktop_session
+
+    source = inspect.getsource(desktop_session.folder_identity)
+    assert "birthtime" not in source and "ctime" not in source
+    calls = []
+    monkeypatch.setattr(desktop_session.os, "name", "nt")
+    monkeypatch.setattr(desktop_session, "_windows_identity", lambda path: calls.append(path) or "w:1:2")
+    assert desktop_session.folder_identity(tmp_path) == "w:1:2"
+    assert calls == [os.path.realpath(tmp_path)]

@@ -83,17 +83,83 @@ def conversation_history(messages):
     return history[::-1]
 
 
-_STORE_LABEL = re.compile(r"[0-9a-f]{32}")
+_STORE_LABEL = re.compile(rb"[0-9a-f]{32}")
+_LABEL_MAX = 256
+
+
+def _windows_identity(path):
+    """Volume serial and file ID of a Windows folder, exactly as the desktop
+    app computes them (amelia_connector::store::folder_identity): FILE_ID_INFO
+    when the file system has 128-bit IDs, else the 64-bit file index. Opening
+    follows links and junctions, so every name for the folder agrees; a copy
+    gets a new ID even when its timestamps were preserved."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    invalid = wintypes.HANDLE(-1).value
+    # GENERIC_READ, share read/write/delete, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS
+    handle = create(str(path), 0x80000000, 0x7, None, 3, 0x02000000, None)
+    if handle in (None, invalid):
+        raise OSError(ctypes.get_last_error(), "could not open the conversation folder")
+    try:
+        class FileIdInfo(ctypes.Structure):
+            _fields_ = [("volume", ctypes.c_ulonglong), ("file_id", ctypes.c_ubyte * 16)]
+
+        info = FileIdInfo()
+        ex = kernel32.GetFileInformationByHandleEx
+        ex.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        if ex(handle, 18, ctypes.byref(info), ctypes.sizeof(info)) and any(info.file_id):
+            file_id = "".join(f"{b:02x}" for b in reversed(bytes(info.file_id)))
+            return f"w:{info.volume:016x}:{file_id}"
+
+        class ByHandle(ctypes.Structure):
+            _fields_ = [("attributes", wintypes.DWORD), ("times", wintypes.DWORD * 6),
+                        ("volume", wintypes.DWORD), ("size_high", wintypes.DWORD),
+                        ("size_low", wintypes.DWORD), ("links", wintypes.DWORD),
+                        ("index_high", wintypes.DWORD), ("index_low", wintypes.DWORD)]
+
+        old = ByHandle()
+        if not kernel32.GetFileInformationByHandle(handle, ctypes.byref(old)):
+            raise OSError(ctypes.get_last_error(), "could not read the conversation folder")
+        return f"w:{old.volume:08x}:{(old.index_high << 32) | old.index_low:016x}"
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def folder_identity(path):
     """The folder's filesystem identity, as the desktop app records it:
-    device and inode on Unix, creation time on Windows. Another name for the
-    folder shares it; a copy of the folder does not."""
-    st = os.stat(os.path.realpath(path))
+    device and inode on Unix, volume serial and file ID on Windows. Another
+    name for the folder shares it; a copy of the folder does not."""
+    real = os.path.realpath(path)
+    if not os.path.isdir(real):
+        raise NotADirectoryError(real)
     if os.name == "nt":
-        return f"w:{getattr(st, 'st_birthtime_ns', None) or st.st_ctime_ns}"
+        return _windows_identity(real)
+    st = os.stat(real)
     return f"u:{st.st_dev}:{st.st_ino}"
+
+
+def parse_store_label(data):
+    """(label, made_for) when `data` is exactly `<32 lowercase hex>\\n<identity>\\n`
+    in at most 256 ASCII bytes, else None. The desktop app reads the file
+    with the same rule (amelia_connector::store::parse_label), so the two can
+    never disagree about a damaged file."""
+    if not isinstance(data, bytes) or len(data) > _LABEL_MAX or not data.endswith(b"\n"):
+        return None
+    if any(b > 0x7F for b in data):
+        return None
+    parts = data[:-1].split(b"\n")
+    if len(parts) != 2:
+        return None
+    label, made_for = parts
+    if not _STORE_LABEL.fullmatch(label) or not made_for or not all(0x21 <= b <= 0x7E for b in made_for):
+        return None
+    return label.decode("ascii"), made_for.decode("ascii")
 
 
 def desktop_store_label(sessions):
@@ -102,16 +168,17 @@ def desktop_store_label(sessions):
     The label file (sessions/.desktop-store-id) holds the label and the
     identity of the folder it was made for. It counts only as a plain file in
     that same folder, so a copied folder never reports the original's label.
-    Read on every call, so the answer always matches the file.
+    Read on every call, so the answer always matches the file; the app repairs
+    a damaged file under its lock and then reads this answer again.
     """
     path = Path(sessions) / ".desktop-store-id"
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return ""
-        lines = path.read_text(encoding="ascii").splitlines()
-        label, made_for = lines[0].strip(), lines[1].strip()
-        if not _STORE_LABEL.fullmatch(label) or made_for != folder_identity(sessions):
+        with open(path, "rb") as handle:
+            parsed = parse_store_label(handle.read(_LABEL_MAX + 1))
+        if parsed is None or parsed[1] != folder_identity(sessions):
             return ""
-    except (OSError, UnicodeDecodeError, IndexError):
+    except (OSError, ValueError):
         return ""
-    return label
+    return parsed[0]
