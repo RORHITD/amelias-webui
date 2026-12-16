@@ -77,13 +77,23 @@ def test_untested_engine_override_still_skips_repair(monkeypatch, tmp_path):
     installer.assert_not_called()
 
 
+def _label_file(folder, label, made_for=None):
+    from api.desktop_session import folder_identity
+
+    identity = made_for or folder_identity(folder)
+    (folder / ".desktop-store-id").write_text(f"{label}\n{identity}\n")
+
+
 @pytest.mark.parametrize("stream_status, active_runs", [("ok", 0), ("ok", 1), ("degraded", 1)])
 def test_desktop_health_names_its_folder_by_label_only(
     monkeypatch, tmp_path, stream_status, active_runs
 ):
     """The desktop app binds to revision AND conversation folder (review
-    desktop4 r4 #2). The folder is reported only as the app's random label:
-    aliases agree, other folders differ, and no path ever leaves the server."""
+    desktop4 r4 #2). The folder is reported only as the app's random label,
+    valid only in the folder it was made for: aliases agree, copies and other
+    folders never do (review redesign r1 #3), and no path ever leaves the
+    server, whatever the request looks like (review redesign r1 #11)."""
+    import shutil
     from types import SimpleNamespace
     from urllib.parse import urlparse
 
@@ -93,21 +103,18 @@ def test_desktop_health_names_its_folder_by_label_only(
     sessions.mkdir()
     alias = tmp_path / "alias"
     alias.symlink_to(sessions, target_is_directory=True)
-    other = tmp_path / "other"
-    other.mkdir()
-    (other / ".desktop-store-id").write_text("b" * 32)
     monkeypatch.setattr(routes, "_streams_lock_health", lambda: {"status": stream_status})
     monkeypatch.setattr(routes, "_run_lifecycle_health", lambda: {"active_runs": active_runs})
     monkeypatch.setattr(routes, "_accept_loop_health", lambda handler: {})
     monkeypatch.setattr(routes, "j", lambda handler, payload, **kw: (payload, kw.get("status", 200)))
-    handler = SimpleNamespace(
-        client_address=("127.0.0.1", 1234),
-        headers={"Host": "127.0.0.1:8787", "X-Amelia-Desktop-Discovery": "1"},
-    )
 
-    def health(folder):
+    def health(folder, **request):
         monkeypatch.setattr(routes, "SESSION_DIR", folder)
-        return routes._handle_health(handler, urlparse("/health"))
+        h = SimpleNamespace(
+            client_address=request.get("client", ("127.0.0.1", 1234)),
+            headers={"Host": "127.0.0.1:8787", **request.get("headers", {})},
+        )
+        return routes._handle_health(h, urlparse("/health"))
 
     monkeypatch.delenv("AMELIA_DESKTOP", raising=False)
     payload, status = health(sessions)
@@ -118,14 +125,37 @@ def test_desktop_health_names_its_folder_by_label_only(
     monkeypatch.setenv("AMELIA_DESKTOP", "1")
     monkeypatch.setenv("AMELIA_DESKTOP_BUNDLE_REVISION", "f" * 40)
     assert health(sessions)[0]["desktop_store"] == ""  # no label yet: matches nothing
-    (sessions / ".desktop-store-id").write_text("a" * 32 + "\n")
+    _label_file(sessions, "a" * 32)
     payload, status = health(sessions)
     assert payload["desktop_store"] == "a" * 32
     assert payload["desktop_revision"] == "f" * 40
     assert status == (200 if stream_status == "ok" else 503)
-    assert health(alias)[0]["desktop_store"] == "a" * 32
+    assert health(alias)[0]["desktop_store"] == "a" * 32, "another name for the folder"
+
+    copy = tmp_path / "copy"
+    shutil.copytree(sessions, copy)
+    assert (copy / ".desktop-store-id").read_text() == (sessions / ".desktop-store-id").read_text()
+    assert health(copy)[0]["desktop_store"] == "", "a copy never reports the original's label"
+
+    other = tmp_path / "other"
+    other.mkdir()
+    _label_file(other, "b" * 32)
     assert health(other)[0]["desktop_store"] == "b" * 32
     (other / ".desktop-store-id").write_text("not a label")
     assert health(other)[0]["desktop_store"] == ""
-    text = str(health(sessions)[0])
-    assert str(tmp_path) not in text and "desktop_discovery_sessions" not in text
+    linked = tmp_path / "linked"
+    linked.mkdir()
+    (linked / ".desktop-store-id").symlink_to(sessions / ".desktop-store-id")
+    assert health(linked)[0]["desktop_store"] == "", "a link is never a label"
+
+    for request in (
+        {},
+        {"headers": {"X-Amelia-Desktop-Discovery": "1"}},
+        {"headers": {"X-Amelia-Desktop-Discovery": "1", "Origin": "https://example.com"}},
+        {"headers": {"X-Amelia-Desktop-Discovery": "1", "X-Forwarded-For": "203.0.113.9"}},
+        {"headers": {"X-Amelia-Desktop-Discovery": "1", "Forwarded": "for=203.0.113.9"}},
+        {"client": ("192.0.2.1", 1234), "headers": {"X-Amelia-Desktop-Discovery": "1"}},
+    ):
+        text = str(health(sessions, **request)[0])
+        assert str(tmp_path) not in text and str(sessions.resolve()) not in text, request
+        assert "desktop_discovery_sessions" not in text, request

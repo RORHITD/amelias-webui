@@ -1,8 +1,10 @@
 """Project and carried-history validation for the desktop console."""
 
 from collections import OrderedDict
+import os
 from pathlib import Path
 import re
+import stat
 from threading import Lock
 from uuid import UUID
 
@@ -84,15 +86,32 @@ def conversation_history(messages):
 _STORE_LABEL = re.compile(r"[0-9a-f]{32}")
 
 
+def folder_identity(path):
+    """The folder's filesystem identity, as the desktop app records it:
+    device and inode on Unix, creation time on Windows. Another name for the
+    folder shares it; a copy of the folder does not."""
+    st = os.stat(os.path.realpath(path))
+    if os.name == "nt":
+        return f"w:{getattr(st, 'st_birthtime_ns', None) or st.st_ctime_ns}"
+    return f"u:{st.st_dev}:{st.st_ino}"
+
+
 def desktop_store_label(sessions):
     """The desktop app's random label for this conversation folder, or ''.
 
-    Read on every call: the desktop app creates it (sessions/.desktop-store-id)
-    and compares it with what this server reports, so two spellings of one
-    folder agree and two different folders never do.
+    The label file (sessions/.desktop-store-id) holds the label and the
+    identity of the folder it was made for. It counts only as a plain file in
+    that same folder, so a copied folder never reports the original's label.
+    Read on every call, so the answer always matches the file.
     """
+    path = Path(sessions) / ".desktop-store-id"
     try:
-        value = (Path(sessions) / ".desktop-store-id").read_text(encoding="ascii").strip()
-    except (OSError, UnicodeDecodeError):
+        if not stat.S_ISREG(os.lstat(path).st_mode):
+            return ""
+        lines = path.read_text(encoding="ascii").splitlines()
+        label, made_for = lines[0].strip(), lines[1].strip()
+        if not _STORE_LABEL.fullmatch(label) or made_for != folder_identity(sessions):
+            return ""
+    except (OSError, UnicodeDecodeError, IndexError):
         return ""
-    return value if _STORE_LABEL.fullmatch(value) else ""
+    return label
