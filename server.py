@@ -99,6 +99,15 @@ from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
+if __name__ == '__main__':
+    # The very first thing a running server does: take the conversation
+    # folder. Importing configuration below already writes settings and
+    # workspaces, so a server that cannot take the folder must stop before
+    # it (api/conversation_lock.py).
+    from api import conversation_lock as _conversation_lock
+
+    _HELD = _conversation_lock.hold_or_exit(_conversation_lock.session_dir())
+
 from api.auth import check_auth, reset_trusted_auth_request_state
 from api.config import HOST, PORT, STATE_DIR, SESSION_DIR, DEFAULT_WORKSPACE
 from api.helpers import (
@@ -545,18 +554,18 @@ def _abort_if_already_serving(host: str, port: int) -> None:
 
 
 def main() -> None:
-    # Before anything else: recovery, the index rebuild and binding all wait
-    # until this process holds the conversation folder. A server that cannot
-    # take it writes nothing and exits (api/conversation_lock.py).
+    # Run as a program, the folder was taken at the top of this file, before
+    # configuration was imported. Called directly (tests), take it here.
     from api import conversation_lock
 
-    try:
-        held = conversation_lock.hold(SESSION_DIR)
-    except conversation_lock.FolderInUse as exc:
-        print(f'[!!] {exc}', flush=True)
+    held = globals().get('_HELD') or conversation_lock.hold_or_exit(SESSION_DIR)
+    if conversation_lock._plain(held.directory) != conversation_lock._plain(SESSION_DIR):
+        print(f'[!!] {conversation_lock.MOVED_MESSAGE}', flush=True)
         sys.exit(conversation_lock.IN_USE_EXIT)
     with held:
         conversation_lock.watch(held)
+        if '_HELD' in globals():
+            conversation_lock.guard(held)
         _serve(held)
 
 

@@ -519,10 +519,27 @@ def _health_ok(url: str, verify: bool = True) -> bool:
         return False
 
 
-# server.py exits with this when another server holds the conversation
-# folder (api/conversation_lock.IN_USE_EXIT; not imported, bootstrap runs
-# before the server's own dependencies are known to be installed).
+# server.py exits with these when it refuses the conversation folder
+# (api/conversation_lock.IN_USE_EXIT and UNSUPPORTED_EXIT). bootstrap exits
+# with the same code, so the desktop app can tell them apart.
 FOLDER_IN_USE_EXIT = 75
+FOLDER_UNSUPPORTED_EXIT = 78
+_SERVER_REFUSALS = {
+    FOLDER_IN_USE_EXIT: (
+        "Another copy of Amelia is using these conversations. "
+        "Close it, or restart your computer, then try again."
+    ),
+    FOLDER_UNSUPPORTED_EXIT: (
+        "Amelia keeps conversations only on this computer's own disk. "
+        "Move the conversation folder off the network or shared drive, then try again."
+    ),
+}
+
+
+class ServerRefused(RuntimeError):
+    def __init__(self, code):
+        super().__init__(_SERVER_REFUSALS[code])
+        self.exit_code = code
 
 
 def wait_for_health(url: str, timeout: float = 25.0, stop=None) -> str:
@@ -810,12 +827,10 @@ def main() -> int:
 
     health_url = f"{scheme}://{args.host}:{args.port}/health"
     healthy_scheme = wait_for_health(health_url, stop=lambda: proc.poll() is not None)
-    if not healthy_scheme and proc.poll() == FOLDER_IN_USE_EXIT:
-        # The server wrote nothing: another one holds these conversations.
-        raise RuntimeError(
-            "Another copy of Amelia is using these conversations. "
-            "Close it, or restart your computer, then try again."
-        )
+    if not healthy_scheme and proc.poll() in _SERVER_REFUSALS:
+        # The server changed nothing: another one holds these conversations,
+        # or they are on storage that cannot keep one writer.
+        raise ServerRefused(proc.poll())
     if not healthy_scheme:
         raise RuntimeError(
             f"Web UI did not become healthy at {health_url}. "
@@ -843,4 +858,4 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except Exception as exc:
         print(f"[bootstrap] ERROR: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+        raise SystemExit(getattr(exc, "exit_code", 1))

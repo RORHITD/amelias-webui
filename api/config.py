@@ -77,16 +77,17 @@ TLS_ENABLED = TLS_CERT is not None and TLS_KEY is not None
 _DEFAULT_HERMES_HOME = _platform_default_hermes_home()
 _DEFAULT_STATE_HOME = Path(os.getenv("HERMES_HOME") or _DEFAULT_HERMES_HOME).expanduser()
 
-STATE_DIR = (
-    Path(os.getenv("HERMES_WEBUI_STATE_DIR", str(_DEFAULT_STATE_HOME / "webui")))
-    .expanduser()
-    .resolve()
-)
+# One computation, shared with api/conversation_lock.py: server.py locks the
+# conversation folder from there BEFORE this module is imported (importing it
+# writes settings and workspaces), and must lock exactly this folder.
+from api import conversation_lock as _conversation_lock
 
-# Resolved once, through every link including `sessions` itself: the server
-# locks this real folder at start (api/conversation_lock.py) and every read,
-# write and index below goes to it, never to wherever a link points later.
-SESSION_DIR = (STATE_DIR / "sessions").resolve()
+STATE_DIR = _conversation_lock.state_dir()
+
+# Resolved once, through every link including `sessions` itself: every read,
+# write and index below goes to the locked real folder, never to wherever a
+# link points later.
+SESSION_DIR = _conversation_lock.session_dir()
 WORKSPACES_FILE = STATE_DIR / "workspaces.json"
 SESSION_INDEX_FILE = SESSION_DIR / "_index.json"
 SETTINGS_FILE = STATE_DIR / "settings.json"

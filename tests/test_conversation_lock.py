@@ -14,6 +14,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -30,7 +31,7 @@ def _free_port():
         return s.getsockname()[1]
 
 
-def _env(base, port):
+def _env(base, port, **extra):
     env = {
         key: value
         for key, value in os.environ.items()
@@ -53,16 +54,17 @@ def _env(base, port):
         "AMELIA_DESKTOP": "1",
         "AMELIA_DESKTOP_BUNDLE_REVISION": "f" * 40,
     })
+    env.update(extra)
     return env
 
 
-def _start(base, port, log_name):
+def _start(base, port, log_name, **extra):
     (base / "home").mkdir(exist_ok=True)
     log = open(base / log_name, "wb")
     proc = subprocess.Popen(
         [sys.executable, str(REPO / "server.py")],
         cwd=str(REPO),
-        env=_env(base, port),
+        env=_env(base, port, **extra),
         stdout=log,
         stderr=subprocess.STDOUT,
     )
@@ -124,16 +126,26 @@ def base(tmp_path):
 
 
 def test_second_server_cannot_start_or_write_while_the_first_holds_the_folder(base):
+    import json
+
     first_port, second_port = _free_port(), _free_port()
+    (base / "state").mkdir()
+    (base / "state" / "settings.json").write_text(json.dumps({"default_workspace": str(base / "workspace")}))
     first = _start(base, first_port, "first.log")
     try:
         assert _wait_healthy(first, first_port), (base / "first.log").read_text(errors="replace")
         sessions = base / "state" / "sessions"
         assert (sessions / ".server.address").read_text().strip() == f"127.0.0.1:{first_port}"
         time.sleep(1.0)  # let the first server finish its own start-up writes
+        # Review r4 #4: a losing server must not even import configuration,
+        # which would save its own default workspace into settings.json.
+        assert (base / "state" / "settings.json").exists()
         before = _snapshot(base / "state")
 
-        second = _start(base, second_port, "second.log")
+        second = _start(
+            base, second_port, "second.log",
+            HERMES_WEBUI_DEFAULT_WORKSPACE=str(base / "workspace-b"),
+        )
         try:
             code = second.wait(timeout=60)
         finally:
@@ -143,6 +155,7 @@ def test_second_server_cannot_start_or_write_while_the_first_holds_the_folder(ba
         assert "Another copy of Amelia is using these conversations" in output
         assert not _listening(second_port), "the second server never listened"
         assert _snapshot(base / "state") == before, "the second server wrote nothing"
+        assert not (base / "workspace-b").exists(), "nor created its workspace"
         assert _health(first_port) == 200, "the first server is untouched"
     finally:
         _stop(first)
@@ -287,3 +300,159 @@ def test_windows_refuses_to_move_a_held_folder(base):
         assert held.still_ours()
     finally:
         held.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="creating links needs extra rights on Windows")
+def test_a_second_server_reaching_the_folder_through_another_name_is_refused(base):
+    """The original alias-versus-real-path contention case: the same folder
+    named through a link is the same lock."""
+    first_port, second_port = _free_port(), _free_port()
+    first = _start(base, first_port, "first.log")
+    try:
+        assert _wait_healthy(first, first_port), (base / "first.log").read_text(errors="replace")
+        alias = base / "state-alias"
+        alias.symlink_to(base / "state", target_is_directory=True)
+        time.sleep(1.0)
+        before = _snapshot(base / "state")
+        second = _start(base, second_port, "second.log", HERMES_WEBUI_STATE_DIR=str(alias))
+        try:
+            assert second.wait(timeout=60) == conversation_lock.IN_USE_EXIT
+        finally:
+            _stop(second)
+        assert _snapshot(base / "state") == before
+    finally:
+        _stop(first)
+
+
+def _post(port, path, body):
+    import json
+
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder with an open file")
+def test_a_server_never_writes_into_another_servers_folder_after_a_swap(base):
+    """Review r4 #3: A's folder was moved aside and its old place linked to
+    B's folder; a rename on A landed in B within milliseconds, before A's
+    watchdog ran. Every file operation inside the folder now checks first."""
+    import urllib.error  # noqa: F401  (used by _post)
+
+    a_base, b_base = base / "a", base / "b"
+    a_base.mkdir()
+    b_base.mkdir()
+    a_port, b_port = _free_port(), _free_port()
+    a = _start(a_base, a_port, "a.log")
+    b = _start(b_base, b_port, "b.log")
+    try:
+        assert _wait_healthy(a, a_port), (a_base / "a.log").read_text(errors="replace")
+        assert _wait_healthy(b, b_port), (b_base / "b.log").read_text(errors="replace")
+        status, created = _post(a_port, "/api/session/new", {})
+        assert status == 200, created
+        session_id = (created.get("session") or {}).get("session_id") or created.get("session_id")
+        assert session_id
+        time.sleep(1.0)
+        b_sessions = b_base / "state" / "sessions"
+        before = _snapshot(b_sessions)
+        a_sessions = a_base / "state" / "sessions"
+        a_sessions.rename(a_base / "state" / "sessions-moved")
+        a_sessions.symlink_to(b_sessions, target_is_directory=True)
+        status, _ = _post(a_port, "/api/session/rename", {"session_id": session_id, "title": "Moved"})
+        assert status != 200, "the write was refused"
+        assert _snapshot(b_sessions) == before, "nothing landed in B's folder"
+        assert a.wait(timeout=15) == conversation_lock.IN_USE_EXIT
+        assert _health(b_port) == 200, "B is untouched"
+    finally:
+        _stop(a)
+        _stop(b)
+
+
+_GUARDED = textwrap.dedent("""
+    import os, sys
+    sys.path.insert(0, sys.argv[1])
+    from pathlib import Path
+    from api import conversation_lock
+    folder = Path(sys.argv[2])
+    held = conversation_lock.hold(folder)
+    conversation_lock.guard(held)
+    (folder / "before.txt").write_text("ok")
+    # Someone else moves the folder and puts a new one in its place.
+    import subprocess
+    subprocess.run([sys.executable, "-c", "import os, sys; os.rename(sys.argv[1], sys.argv[2]); os.mkdir(sys.argv[1])",
+                    str(folder), str(folder.with_name("moved"))], check=True)
+    results = []
+    for attempt in (
+        lambda: (folder / "after.txt").write_text("x"),
+        lambda: open(folder / "before.txt").read(),
+        lambda: os.replace(folder.with_name("moved") / "before.txt", folder / "x.txt"),
+    ):
+        try:
+            attempt()
+            results.append("allowed")
+        except PermissionError:
+            results.append("refused")
+    print(",".join(results))
+""")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder with an open file")
+def test_every_file_operation_in_a_replaced_folder_is_refused(base):
+    folder = base / "sessions"
+    out = subprocess.run(
+        [sys.executable, "-c", _GUARDED, str(REPO), str(folder)],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert out.stdout.strip() == "refused,refused,refused", out.stderr
+    assert not (folder / "after.txt").exists() and not (folder / "x.txt").exists()
+
+
+def test_network_storage_is_refused_and_nothing_is_created(base, monkeypatch):
+    """Review r4 #7: a lock on a network share may exclude only processes
+    on one computer. Such storage is refused, distinctly from a folder in use,
+    before anything is created there."""
+    monkeypatch.setattr(conversation_lock, "storage_is_local", lambda path: False)
+    folder = base / "share" / "sessions"
+    with pytest.raises(conversation_lock.UnsupportedFolder) as refused:
+        conversation_lock.hold(folder)
+    assert refused.value.exit_code == conversation_lock.UNSUPPORTED_EXIT != conversation_lock.IN_USE_EXIT
+    assert not folder.exists()
+
+
+def test_the_local_disk_counts_as_local_storage(base):
+    assert conversation_lock.storage_is_local(base)
+
+
+def test_linux_network_mounts_are_recognised(base):
+    mountinfo = base / "mountinfo"
+    mountinfo.write_text(
+        "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+        "40 22 0:44 / /home/me/shared rw,relatime shared:9 - nfs4 srv:/export rw,local_lock=flock\n"
+        "41 22 0:45 / /mnt/smb\\040box rw - cifs //box/share rw\n"
+    )
+    kind = lambda path: conversation_lock._linux_fs_type(path, str(mountinfo))  # noqa: E731
+    assert kind("/home/me/notes") == "ext4"
+    assert kind("/home/me/shared/.hermes/webui/sessions") == "nfs4"
+    assert kind("/mnt/smb box/x") == "cifs"
+    assert "nfs4" in conversation_lock._NETWORK_TYPES and "cifs" in conversation_lock._NETWORK_TYPES
+    assert "ext4" not in conversation_lock._NETWORK_TYPES
+
+
+def test_the_server_refuses_network_storage_with_its_own_code(base):
+    code = (
+        "import sys; sys.path.insert(0, sys.argv[1]); from api import conversation_lock as c; "
+        "c.storage_is_local = lambda path: False; c.hold_or_exit(c.session_dir())"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code, str(REPO)], env=_env(base, _free_port()),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert out.returncode == conversation_lock.UNSUPPORTED_EXIT, out.stdout + out.stderr
+    assert "own disk" in out.stdout
+    assert not (base / "state").exists(), "nothing created"
