@@ -226,7 +226,7 @@ def test_damaged_logs_caches_journals_and_the_index_are_never_copied(base):
     )
     state = _state(base)
     earlier_version.bring_over(state, earlier)
-    names = sorted(str(p.relative_to(state)) for p in state.rglob("*") if p.is_file())
+    names = sorted(p.relative_to(state).as_posix() for p in state.rglob("*") if p.is_file())
     assert names == ["sessions/_brought_over.json", "sessions/aaaaaaaaaaaa.json"], names
     assert not (state / "sessions" / ".desktop-store-id").exists(), "the label belongs to its own folder"
 

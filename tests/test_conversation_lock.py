@@ -100,7 +100,9 @@ def _listening(port):
 def _snapshot(folder):
     files = {}
     for path in sorted(Path(folder).rglob("*")):
-        if path.is_file():
+        # The lock file is a byte lock, not content: Windows refuses to read
+        # the locked byte while a server holds it.
+        if path.is_file() and path.name != conversation_lock.LOCK_FILE:
             st = path.stat()
             files[str(path.relative_to(folder))] = (
                 st.st_size,
