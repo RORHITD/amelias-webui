@@ -10,16 +10,27 @@ writes, renames or removes anything in the earlier folder: it is only read.
 server has taken the lock on its own folder and before it imports anything
 that writes, so the one server is the only writer of the new folder.
 
+Everything written here is private to the person: every folder 0700 and
+every file 0600 from the moment it exists (the earlier version kept all of
+this inside the engine's 0700 home). A file whose mode cannot be set is not
+left behind.
+
 Rules (every one of them leaves the earlier folder untouched):
 
 - First start only (no record yet): every regular file at the top of the
   earlier folder (settings, workspaces, projects, sign-in keys, ...) that the
-  new folder lacks is copied with its mode, and so is every ``sessions/_*.json``
-  bookkeeping file except the index. Logs, caches, lock and address files,
-  temporary files, backups, the index and the two journal folders are never
+  new folder lacks is copied, and so is every ``sessions/_*.json``
+  bookkeeping file except the index. At the top level and in ``sessions/``,
+  logs, caches, lock and address files, temporary files, backups, the index
+  and the two journal folders are the engine's own scratch and are never
   copied.
-- Every start: files in the other subfolders (attachments, uploads, ...) that
-  the new folder lacks are copied. Nothing is overwritten, nothing deleted.
+- Every start, the person's own files in the other subfolders (attachments,
+  uploads, ...), whatever they are called: a file the new folder lacks is
+  copied; a file the earlier version changed since it was brought over
+  (size or modification time) is copied again while the copy here is still
+  exactly what was brought over, which also repairs a file caught while the
+  earlier version was still writing it. Nothing the person changed here is
+  overwritten, nothing is deleted.
 - Every start, each conversation ``sessions/<id>.json`` by content hash,
   recorded in ``sessions/_brought_over.json`` (an underscore name, which the
   server never reads as a conversation):
@@ -28,9 +39,13 @@ Rules (every one of them leaves the earlier folder untouched):
   version while the copy here is exactly what was brought over -> the copy is
   replaced; changed in the earlier version while the copy here changed too or
   is gone -> the earlier version comes in as a separate conversation (new id,
-  title "<title> (earlier version)"). What this version wrote is never replaced.
-  A file that is not a JSON object naming its own id is skipped and looked at
-  again next start.
+  title "<title> (earlier version)"), and later changes update that one
+  separate copy while it is untouched here. What this version wrote is never
+  replaced. A file that is not a JSON object naming its own id is skipped and
+  looked at again next start.
+- If the record exists but cannot be read, no conversation is copied or
+  replaced (a damaged record must not bring back what was deleted here) and
+  the log says so; files and first-start copies still follow their rules.
 - If anything was copied, replaced or added, ``sessions/_index.json`` is removed
   so start-up rebuilds it from the files.
 
@@ -40,14 +55,17 @@ Standard library only: this runs before the rest of the server is imported.
 import hashlib
 import json
 import os
+import stat
 import sys
 import uuid
 from pathlib import Path
 
 RECORD_FILE = "_brought_over.json"
-RECORD_VERSION = 1
+RECORD_VERSION = 2
 SEPARATE_SUFFIX = " (earlier version)"
 INDEX_FILE = "_index.json"
+DIR_MODE = 0o700
+FILE_MODE = 0o600
 
 _SAFE_ID_CHARS = frozenset("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-")
 _SKIP_TOP_DIRS = {"sessions", "workspace", "__pycache__"}
@@ -55,9 +73,14 @@ _SKIP_SESSION_DIRS = {"_run_journal", "_turn_journal"}
 _NEVER_FILES = {INDEX_FILE, "models_cache.json", RECORD_FILE}
 
 
-def _never(name):
-    """Files that carry no conversation and must not be copied: logs, caches,
-    the lock and address, temporary files, backups, the index, this record."""
+class RecordUnreadable(RuntimeError):
+    """The record exists but cannot be read."""
+
+
+def _engine_scratch(name):
+    """The engine's own files at the top level and in ``sessions/``: logs,
+    caches, the lock and address, temporary files, backups, the index, this
+    record. Never applied to the person's own files in other folders."""
     return (
         name in _NEVER_FILES
         or name.endswith(".log")
@@ -82,21 +105,46 @@ def _same_folder(a, b):
         return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
-def _write_atomically(target, data, mode=None):
-    """Write ``data`` next to ``target`` and move it into place in one step.
-    Only a file this call created is ever removed."""
-    target.parent.mkdir(parents=True, exist_ok=True)
+# ── Private files and folders ───────────────────────────────────────────────
+
+def make_private_dir(path):
+    """Create ``path`` and its missing parents owner-only (0700), and tighten
+    ``path`` itself to 0700 when it already existed. Folders that already
+    existed above it are left as they are. Raises OSError when a mode cannot
+    be set."""
+    path = Path(path)
+    missing = []
+    current = path
+    while not current.exists() and current.parent != current:
+        missing.append(current)
+        current = current.parent
+    for folder in reversed(missing):
+        os.mkdir(folder, DIR_MODE)
+        if os.name != "nt":
+            os.chmod(folder, DIR_MODE)
+    if os.name != "nt":
+        os.chmod(path, DIR_MODE)
+        if stat.S_IMODE(os.stat(path).st_mode) != DIR_MODE:
+            raise PermissionError(f"could not make {path} private")
+
+
+def _write_private(target, data):
+    """Write ``data`` next to ``target`` as a file that is 0600 from the moment
+    it exists, and move it into place in one step. Only a file this call
+    created is ever removed. Raises OSError (including when the mode cannot
+    be set; then nothing is left behind)."""
+    make_private_dir(target.parent)
     temp = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, FILE_MODE)
     try:
-        with open(temp, "xb") as handle:
+        with os.fdopen(fd, "wb") as handle:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if mode is not None:
-            try:
-                os.chmod(temp, mode)
-            except OSError:
-                pass
+        if os.name != "nt":
+            os.chmod(temp, FILE_MODE)
+            if stat.S_IMODE(os.stat(temp).st_mode) != FILE_MODE:
+                raise PermissionError(f"could not make {temp.name} private")
         os.replace(temp, target)
     except BaseException:
         try:
@@ -106,63 +154,124 @@ def _write_atomically(target, data, mode=None):
         raise
 
 
+def _stamp(st):
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _read_stable(source):
+    """The bytes of ``source`` and its stamp, or None when it changed while
+    being read (the earlier version was still writing it: next start)."""
+    before = os.stat(source)
+    data = source.read_bytes()
+    after = os.stat(source)
+    if _stamp(before) != _stamp(after) or len(data) != after.st_size:
+        return None
+    return data, _stamp(after)
+
+
+# ── The record ──────────────────────────────────────────────────────────────
+
+def _load_record(path):
+    """The record as {"sessions": {...}, "files": {...}}, {} when there is
+    none yet; RecordUnreadable when it exists but cannot be read."""
+    if not path.exists():
+        return {"sessions": {}, "files": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RecordUnreadable(str(exc)) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
+        raise RecordUnreadable("not a record")
+    sessions = {}
+    for sid, entry in data["sessions"].items():
+        if isinstance(entry, str):  # version 1
+            sessions[str(sid)] = {"hash": entry}
+        elif isinstance(entry, dict) and isinstance(entry.get("hash"), str):
+            sessions[str(sid)] = {
+                key: entry[key] for key in ("hash", "fork", "fork_hash") if isinstance(entry.get(key), str)
+            }
+    files = data.get("files")
+    files = {str(k): v for k, v in files.items()} if isinstance(files, dict) else {}
+    return {"sessions": sessions, "files": files}
+
+
+def _save_record(path, record):
+    payload = {
+        "version": RECORD_VERSION,
+        "sessions": dict(sorted(record["sessions"].items())),
+        "files": dict(sorted(record["files"].items())),
+    }
+    _write_private(path, json.dumps(payload, indent=1).encode("utf-8"))
+
+
+# ── Files ───────────────────────────────────────────────────────────────────
+
 def _copy_if_absent(source, target):
-    """Copy a regular file where the new folder has none. False when it was
-    already there or could not be read."""
-    if target.exists() or os.path.lexists(target):
+    """Copy a regular file where the new folder has none (first-start rule for
+    the engine's own top-level files). False when it was already there or
+    could not be read or written privately."""
+    if os.path.lexists(target):
         return False
     try:
         if not source.is_file() or source.is_symlink():
             return False
-        data = source.read_bytes()
-        mode = source.stat().st_mode & 0o777
-    except OSError:
-        return False
-    try:
-        _write_atomically(target, data, mode)
+        read = _read_stable(source)
+        if read is None:
+            return False
+        _write_private(target, read[0])
     except OSError:
         return False
     return True
 
 
-def _copy_tree_new_files(source, target, skip_dirs=()):
-    """Every regular file under ``source`` that ``target`` lacks, recursively.
-    Links are not followed. Returns how many files were copied."""
-    copied = 0
+def _bring_over_files(source, target, rel, files, result):
+    """The person's own files under ``source`` (attachments, uploads, ...):
+    every regular file, whatever its name. Copied where missing; copied again
+    when the earlier version changed it and the copy here is still what was
+    brought over. ``files`` is the record of what was brought over, by
+    relative path."""
     try:
         entries = list(os.scandir(source))
     except OSError:
-        return 0
+        return
     for entry in entries:
+        name = entry.name
+        path = f"{rel}/{name}" if rel else name
         try:
             if entry.is_symlink():
                 continue
             if entry.is_dir(follow_symlinks=False):
-                if entry.name in skip_dirs or entry.name == "__pycache__":
+                if name == "__pycache__":
                     continue
-                copied += _copy_tree_new_files(Path(entry.path), target / entry.name, skip_dirs)
-            elif entry.is_file(follow_symlinks=False) and not _never(entry.name):
-                if _copy_if_absent(Path(entry.path), target / entry.name):
-                    copied += 1
+                _bring_over_files(Path(entry.path), target / name, path, files, result)
+                continue
+            if not entry.is_file(follow_symlinks=False):
+                continue
+            src_stamp = _stamp(entry.stat(follow_symlinks=False))
+            recorded = files.get(path)
+            dest = target / name
+            here = os.lstat(dest) if os.path.lexists(dest) else None
+            if here is not None and recorded is None:
+                continue  # already here, never brought over: the person's
+            if here is not None and recorded.get("src") == src_stamp:
+                continue  # unchanged there
+            if here is not None and recorded.get("dst") != _stamp(here):
+                continue  # changed here: never overwritten
+            read = _read_stable(Path(entry.path))
+            if read is None:
+                result["unstable"] += 1
+                continue  # still being written there: next start
+            data, src_stamp = read
+            _write_private(dest, data)
+            files[path] = {"src": src_stamp, "dst": _stamp(os.lstat(dest))}
+            result["files"] += 1
+            result["changed"] = True
         except OSError:
+            result["skipped"] += 1
             continue
-    return copied
 
 
-def _load_record(path):
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict) or not isinstance(data.get("sessions"), dict):
-        return None
-    return {str(k): str(v) for k, v in data["sessions"].items()}
-
-
-def _save_record(path, sessions):
-    payload = {"version": RECORD_VERSION, "sessions": dict(sorted(sessions.items()))}
-    _write_atomically(path, json.dumps(payload, indent=1).encode("utf-8"))
-
+# ── Conversations ───────────────────────────────────────────────────────────
 
 def _conversation(data, sid):
     """The parsed conversation when ``data`` is a JSON object naming ``sid``
@@ -176,34 +285,55 @@ def _conversation(data, sid):
     return parsed
 
 
-def _separate_copy(parsed, new_sessions):
-    """Write the earlier version's conversation beside the one here, under a
-    new id it cannot collide with. Returns the new id."""
+def _separate_bytes(parsed, new_id):
+    copy = dict(parsed)
+    copy["session_id"] = new_id
+    title = copy.get("title")
+    title = title if isinstance(title, str) and title.strip() else "Untitled"
+    if not title.endswith(SEPARATE_SUFFIX):
+        title += SEPARATE_SUFFIX
+    copy["title"] = title
+    # A share token names exactly one conversation; the copy gets none.
+    copy.pop("share_token", None)
+    copy.pop("share_created_at", None)
+    return json.dumps(copy, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def _separate_copy(parsed, new_sessions, entry):
+    """Write the earlier version's conversation beside the one here: into the
+    one separate copy made before, while that copy is still what was written
+    there, else under a new id. Records the copy. Returns its id."""
+    fork = entry.get("fork")
+    fork_hash = entry.get("fork_hash")
+    if fork and fork_hash:
+        target = new_sessions / f"{fork}.json"
+        try:
+            here = target.read_bytes() if target.exists() else None
+        except OSError:
+            here = None
+        if here is not None and _sha256(here) == fork_hash:
+            data = _separate_bytes(parsed, fork)
+            _write_private(target, data)
+            entry["fork_hash"] = _sha256(data)
+            return fork
     while True:
         new_id = uuid.uuid4().hex[:12]
         target = new_sessions / f"{new_id}.json"
         if not target.exists():
             break
-    copy = dict(parsed)
-    copy["session_id"] = new_id
-    title = copy.get("title")
-    title = title if isinstance(title, str) and title.strip() else "Untitled"
-    copy["title"] = title + SEPARATE_SUFFIX
-    # A share token names exactly one conversation; the copy gets none.
-    copy.pop("share_token", None)
-    copy.pop("share_created_at", None)
-    _write_atomically(target, json.dumps(copy, ensure_ascii=False, indent=2).encode("utf-8"))
+    data = _separate_bytes(parsed, new_id)
+    _write_private(target, data)
+    entry["fork"] = new_id
+    entry["fork_hash"] = _sha256(data)
     return new_id
 
 
-def _bring_over_sessions(old_sessions, new_sessions, first_start, record_path):
-    recorded = _load_record(record_path) or {}
-    result = {"copied": 0, "replaced": 0, "separate": 0, "skipped": 0, "bookkeeping": 0}
+def _bring_over_sessions(old_sessions, new_sessions, first_start, record, result):
+    recorded = record["sessions"]
     try:
         entries = sorted(os.scandir(old_sessions), key=lambda e: e.name)
     except OSError:
-        return result, recorded, False
-    changed = False
+        return
     for entry in entries:
         name = entry.name
         try:
@@ -211,7 +341,7 @@ def _bring_over_sessions(old_sessions, new_sessions, first_start, record_path):
                 continue
         except OSError:
             continue
-        if _never(name) or not name.endswith(".json"):
+        if _engine_scratch(name) or not name.endswith(".json"):
             continue
         if name.startswith("_"):
             # Bookkeeping this version then keeps itself (deleted-session
@@ -219,7 +349,7 @@ def _bring_over_sessions(old_sessions, new_sessions, first_start, record_path):
             # earlier version is not brought back by other means.
             if first_start and _copy_if_absent(Path(entry.path), new_sessions / name):
                 result["bookkeeping"] += 1
-                changed = True
+                result["changed"] = True
             continue
         if name.startswith("."):
             continue
@@ -227,77 +357,94 @@ def _bring_over_sessions(old_sessions, new_sessions, first_start, record_path):
         if not _safe_id(sid):
             continue
         try:
-            data = Path(entry.path).read_bytes()
+            read = _read_stable(Path(entry.path))
         except OSError:
             result["skipped"] += 1
             continue
+        if read is None:
+            result["unstable"] += 1
+            continue
+        data = read[0]
         parsed = _conversation(data, sid)
         if parsed is None:
             result["skipped"] += 1
             continue
         digest = _sha256(data)
-        before = recorded.get(sid)
+        entry_record = recorded.get(sid)
         target = new_sessions / name
-        if before is None:
+        if entry_record is None:
             if target.exists():
                 # Already here without ever being brought over (the same id
                 # on both sides): what is here stays; remember the earlier
                 # version as seen so it is not copied in later.
-                recorded[sid] = digest
+                recorded[sid] = {"hash": digest}
                 continue
             try:
-                _write_atomically(target, data)
+                _write_private(target, data)
             except OSError:
                 result["skipped"] += 1
                 continue
-            recorded[sid] = digest
+            recorded[sid] = {"hash": digest}
             result["copied"] += 1
-            changed = True
+            result["changed"] = True
             continue
-        if before == digest:
+        if entry_record.get("hash") == digest:
             continue
         # The earlier version changed it since it was brought over.
         try:
             here = target.read_bytes() if target.exists() else None
         except OSError:
             here = None
-        if here is not None and _sha256(here) == before:
-            try:
-                _write_atomically(target, data)
-            except OSError:
-                result["skipped"] += 1
-                continue
-            result["replaced"] += 1
-        else:
-            try:
-                _separate_copy(parsed, new_sessions)
-            except OSError:
-                result["skipped"] += 1
-                continue
-            result["separate"] += 1
-        recorded[sid] = digest
-        changed = True
-    return result, recorded, changed
+        try:
+            if here is not None and _sha256(here) == entry_record.get("hash"):
+                _write_private(target, data)
+                result["replaced"] += 1
+            else:
+                _separate_copy(parsed, new_sessions, entry_record)
+                result["separate"] += 1
+        except OSError:
+            result["skipped"] += 1
+            continue
+        entry_record["hash"] = digest
+        result["changed"] = True
+
+
+# ── Entry points ────────────────────────────────────────────────────────────
+
+def _fresh_result():
+    return {
+        "copied": 0, "replaced": 0, "separate": 0, "skipped": 0, "unstable": 0,
+        "bookkeeping": 0, "files": 0, "first_start": False, "index_reset": False,
+        "changed": False, "record_unreadable": False,
+    }
 
 
 def bring_over(state, earlier):
     """Bring the earlier version's files into ``state`` from ``earlier``
     following the rules above. Returns what happened. Writes only inside
-    ``state``; never raises for a damaged earlier folder."""
+    ``state``, privately; never raises for a damaged earlier folder."""
     state, earlier = Path(state), Path(earlier)
-    nothing = {
-        "copied": 0, "replaced": 0, "separate": 0, "skipped": 0, "bookkeeping": 0,
-        "files": 0, "first_start": False, "index_reset": False,
-    }
+    result = _fresh_result()
     if not earlier.is_dir() or (state.exists() and _same_folder(state, earlier)):
-        return nothing
+        return result
     new_sessions = state / "sessions"
     old_sessions = earlier / "sessions"
     record_path = new_sessions / RECORD_FILE
-    first_start = not record_path.exists()
-    new_sessions.mkdir(parents=True, exist_ok=True)
+    make_private_dir(new_sessions)
+    try:
+        record = _load_record(record_path)
+    except RecordUnreadable as exc:
+        print(
+            f"[!!] The record of what was brought over from the earlier version cannot be read "
+            f"({exc}); no conversation is copied or replaced until it can. Files still come over.",
+            file=sys.stderr, flush=True,
+        )
+        record = None
+        result["record_unreadable"] = True
+    first_start = record is not None and not record_path.exists()
+    result["first_start"] = first_start
+    files_record = record["files"] if record is not None else {}
 
-    files = 0
     try:
         top = list(os.scandir(earlier))
     except OSError:
@@ -309,29 +456,21 @@ def bring_over(state, earlier):
             if entry.is_dir(follow_symlinks=False):
                 if entry.name in _SKIP_TOP_DIRS:
                     continue
-                files += _copy_tree_new_files(Path(entry.path), state / entry.name)
-            elif first_start and entry.is_file(follow_symlinks=False) and not _never(entry.name):
+                _bring_over_files(Path(entry.path), state / entry.name, entry.name, files_record, result)
+            elif first_start and entry.is_file(follow_symlinks=False) and not _engine_scratch(entry.name):
                 if _copy_if_absent(Path(entry.path), state / entry.name):
-                    files += 1
+                    result["files"] += 1
         except OSError:
             continue
 
-    result = dict(nothing)
-    result["files"] = files
-    result["first_start"] = first_start
-    recorded = {}
-    changed = False
-    if old_sessions.is_dir():
-        sessions_result, recorded, changed = _bring_over_sessions(
-            old_sessions, new_sessions, first_start, record_path
-        )
-        result.update(sessions_result)
-    if first_start or changed:
+    if record is not None and old_sessions.is_dir():
+        _bring_over_sessions(old_sessions, new_sessions, first_start, record, result)
+    if record is not None and (first_start or result["changed"]):
         try:
-            _save_record(record_path, recorded)
+            _save_record(record_path, record)
         except OSError as exc:
             print(f"[!!] Could not record what was brought over: {exc}", file=sys.stderr, flush=True)
-    if changed:
+    if result["changed"]:
         try:
             os.remove(new_sessions / INDEX_FILE)
             result["index_reset"] = True
@@ -340,6 +479,16 @@ def bring_over(state, earlier):
         except OSError:
             pass
     return result
+
+
+def brought_over_ids(state):
+    """The ids of conversations brought over from the earlier version (the
+    earlier version's own copies still use the same ids in the engine's
+    database). Empty when there is no readable record."""
+    try:
+        return set(_load_record(Path(state) / "sessions" / RECORD_FILE)["sessions"])
+    except (RecordUnreadable, OSError):
+        return set()
 
 
 def bring_over_from_environment(state):

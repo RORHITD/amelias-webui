@@ -725,7 +725,16 @@ def main() -> int:
         os.getenv("HERMES_WEBUI_STATE_DIR")
         or Path(os.getenv("HERMES_HOME") or (Path.home() / ".hermes")) / "webui"
     ).expanduser()
-    state_dir.mkdir(parents=True, exist_ok=True)
+    # Private to the person from the first folder on (desktop 0.2.7 keeps
+    # conversations here; the engine's home is 0700 for the same reason).
+    try:
+        from api.earlier_version import make_private_dir
+
+        make_private_dir(state_dir)
+    except Exception:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(state_dir, 0o700)
 
     # Mutate os.environ so child (or post-execv) inherits the resolved values.
     os.environ["HERMES_WEBUI_HOST"] = args.host

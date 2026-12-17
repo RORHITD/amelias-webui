@@ -259,7 +259,8 @@ class Held:
             host = "::1"
         address = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
         temp = self.directory / f"{ADDRESS_FILE}.{os.getpid()}.tmp"
-        temp.write_text(address + "\n", encoding="ascii")
+        with os.fdopen(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="ascii") as handle:
+            handle.write(address + "\n")
         os.replace(temp, self.directory / ADDRESS_FILE)
 
     def close(self):
@@ -306,10 +307,16 @@ def hold(directory, wait=10.0):
         existing = existing.parent
     if not storage_is_local(existing):
         raise UnsupportedFolder(UNSUPPORTED_MESSAGE)
-    directory.mkdir(parents=True, exist_ok=True)
+    # The folder and its parent (the state folder) are private to the person,
+    # 0700, created so and tightened so on every start: the earlier version
+    # kept all of this inside the engine's 0700 home.
+    from api import earlier_version
+
+    earlier_version.make_private_dir(directory.parent)
+    earlier_version.make_private_dir(directory)
     if _plain(os.path.realpath(directory)) != _plain(os.path.normpath(str(directory))):
         raise FolderInUse(MOVED_MESSAGE)
-    handle = (directory / LOCK_FILE).open("a+b")
+    handle = os.fdopen(os.open(directory / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "a+b")
     deadline = time.monotonic() + wait
     while True:
         try:

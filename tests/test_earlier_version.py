@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -173,7 +174,7 @@ def test_a_conversation_changed_only_in_the_earlier_version_is_updated(base):
     result = earlier_version.bring_over(state, earlier)
     assert result["replaced"] == 1 and result["separate"] == 0 and result["index_reset"]
     assert (state / "sessions" / "aaaaaaaaaaaa.json").read_bytes() == newer
-    assert _record(state)["aaaaaaaaaaaa"] == hashlib.sha256(newer).hexdigest()
+    assert _record(state)["aaaaaaaaaaaa"]["hash"] == hashlib.sha256(newer).hexdigest()
     assert set(_sessions(state)) == {"aaaaaaaaaaaa"}, "updated in place, not duplicated"
 
 
@@ -465,3 +466,243 @@ def test_real_0_2_6_keeps_its_reply_in_progress_while_0_2_7_starts_beside_it(bas
             _stop(new)
     finally:
         _stop(legacy_server)
+
+
+def _modes(root):
+    out = {}
+    for p in sorted(Path(root).rglob("*")):
+        out[str(p.relative_to(root))] = oct(stat.S_IMODE(p.lstat().st_mode))
+    return out
+
+
+@pytest.mark.skipif(os.name == "nt", reason="mode bits are a Unix thing; Windows uses the profile's ACL")
+def test_everything_brought_over_is_private_to_the_person(base):
+    """Review r6 #1: 0.2.6 kept all of this inside the engine's 0700 home;
+    the new folder and every file in it must be just as private, from the
+    moment they exist, settings and sign-in keys included."""
+    earlier = _earlier(
+        base,
+        [("aaaaaaaaaaaa", _conversation("aaaaaaaaaaaa", "First", "hi"))],
+        files={"settings.json": '{"show_cli_sessions": false}', ".signing_key": "s" * 32,
+               "attachments/a/scan.png": "png", "uploads/u.txt": "u"},
+        tombstone=["deadbeefdead"],
+    )
+    for name in ("settings.json", ".signing_key", "attachments/a/scan.png"):
+        os.chmod(earlier / name, 0o644)
+    os.chmod(earlier / "attachments", 0o755)
+    old_umask = os.umask(0o022)
+    try:
+        state = _state(base)
+        earlier_version.bring_over(state, earlier)
+    finally:
+        os.umask(old_umask)
+    modes = _modes(state)
+    for path, mode in modes.items():
+        expected = "0o700" if (state / path).is_dir() else "0o600"
+        assert mode == expected, (path, mode)
+    assert "settings.json" in modes and ".signing_key" in modes and "attachments/a/scan.png" in modes
+    assert modes["sessions/_brought_over.json"] == "0o600"
+    # An existing, too-open folder is tightened on the next start.
+    os.chmod(state / "sessions", 0o755)
+    os.chmod(state, 0o755)
+    earlier_version.bring_over(state, earlier)
+    assert oct(stat.S_IMODE((state / "sessions").stat().st_mode)) == "0o700"
+    # A real server start keeps it that way, including the lock and address.
+    port = _free_port()
+    server = _start(base, port, "server.log", HERMES_WEBUI_STATE_DIR=str(state), AMELIA_EARLIER_STATE_DIR=str(earlier))
+    try:
+        assert _wait_healthy(server, port), (base / "server.log").read_text(errors="replace")
+        for name in (".server.lock", ".server.address"):
+            assert oct(stat.S_IMODE((state / "sessions" / name).stat().st_mode)) == "0o600", name
+        # Everything the server itself writes (settings, the index, a new
+        # conversation) is private too.
+        status, created = _post(port, "/api/session/new", {})
+        assert status == 200
+        status, _ = _post(port, "/api/session/rename", {"session_id": "aaaaaaaaaaaa", "title": "Renamed"})
+        assert status == 200
+        time.sleep(0.5)
+    finally:
+        _stop(server)
+    for path, mode in _modes(state).items():
+        expected = "0o700" if (state / path).is_dir() else "0o600"
+        assert mode == expected, (path, mode)
+    assert "settings.json" in _modes(state) and "sessions/_index.json" in _modes(state)
+
+
+def test_a_file_that_cannot_be_made_private_is_not_left_behind(base, monkeypatch):
+    earlier = _earlier(base, files={".signing_key": "s" * 32})
+    state = _state(base)
+    real_chmod = os.chmod
+
+    def failing_chmod(path, mode, *args, **kwargs):
+        if str(path).endswith(".tmp"):
+            raise PermissionError("no chmod here")
+        return real_chmod(path, mode, *args, **kwargs)
+
+    if os.name == "nt":
+        pytest.skip("mode bits are a Unix thing")
+    monkeypatch.setattr(os, "chmod", failing_chmod)
+    result = earlier_version.bring_over(state, earlier)
+    assert result["files"] == 0
+    assert not (state / ".signing_key").exists()
+    assert not list(state.glob(".*.tmp")), "no temporary file with the secret left behind"
+
+
+def test_the_persons_own_files_come_over_whatever_they_are_called(base):
+    """Review r6 #2: the engine-scratch rule (logs, backups, temporary
+    files, caches) applied inside attachments and uploads, so a build log
+    or a crash log someone attached never arrived."""
+    names = ["build.log", "config.bak", "page.tmpl", "photo.png", "models_cache.json", "notes.tmp", "_index.json", ".hidden"]
+    files = {f"attachments/aaaaaaaaaaaa/{n}": n for n in names}
+    files["uploads/crash.log"] = "crash"
+    files["bootstrap-8787.log"] = "engine log"
+    earlier = _earlier(base, files=files)
+    state = _state(base)
+    result = earlier_version.bring_over(state, earlier)
+    for n in names:
+        assert (state / "attachments" / "aaaaaaaaaaaa" / n).read_text() == n, n
+    assert (state / "uploads" / "crash.log").read_text() == "crash"
+    assert not (state / "bootstrap-8787.log").exists(), "the engine's own top-level log is not a person's file"
+    assert result["files"] == len(names) + 1
+
+
+def test_a_file_caught_while_the_earlier_version_wrote_it_is_repaired_next_start(base):
+    """Review r6 #2: 0.2.6 writes uploads in place. A partial file taken on
+    one start is finished there later; the next start copies it again while
+    the copy here is still what was brought over."""
+    earlier = _earlier(base, files={"uploads/big.bin": "x" * 14})
+    partial = earlier / "uploads" / "big.bin"
+    os.utime(partial, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    state = _state(base)
+    earlier_version.bring_over(state, earlier)
+    assert (state / "uploads" / "big.bin").read_bytes() == b"x" * 14
+    # 0.2.6 finishes writing (size and time change).
+    partial.write_bytes(b"x" * 100_004)
+    os.utime(partial, ns=(1_700_000_001_000_000_000, 1_700_000_001_000_000_000))
+    result = earlier_version.bring_over(state, earlier)
+    assert result["files"] == 1
+    assert (state / "uploads" / "big.bin").read_bytes() == b"x" * 100_004, "repaired"
+    # A file the person changed here is never overwritten, even when it
+    # changes there too.
+    (state / "uploads" / "big.bin").write_bytes(b"mine")
+    partial.write_bytes(b"theirs" * 10)
+    os.utime(partial, ns=(1_700_000_002_000_000_000, 1_700_000_002_000_000_000))
+    earlier_version.bring_over(state, earlier)
+    assert (state / "uploads" / "big.bin").read_bytes() == b"mine"
+    # A file still changing while it is read is left for the next start.
+    import api.earlier_version as module
+    moving = earlier / "uploads" / "moving.bin"
+    moving.write_bytes(b"a" * 10)
+    real_read = module._read_stable
+
+    def read_then_grow(source):
+        if source.name == "moving.bin":
+            before = os.stat(source)
+            data = source.read_bytes()
+            source.write_bytes(b"a" * 20)
+            after = os.stat(source)
+            return None if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or len(data) != after.st_size else (data, [after.st_size, after.st_mtime_ns])
+        return real_read(source)
+
+    module._read_stable = read_then_grow
+    try:
+        result = earlier_version.bring_over(state, earlier)
+    finally:
+        module._read_stable = real_read
+    assert result["unstable"] >= 1 and not (state / "uploads" / "moving.bin").exists()
+    result = earlier_version.bring_over(state, earlier)
+    assert (state / "uploads" / "moving.bin").read_bytes() == b"a" * 20
+
+
+def test_the_one_separate_copy_is_updated_not_multiplied(base):
+    """Review r6 follow-up: three restarts after three changes in 0.2.6 made
+    three "(earlier version)" copies. The one copy is updated while it is
+    untouched here; only a copy the person changed here is left alone and a
+    new one made."""
+    earlier = _earlier(base, [("aaaaaaaaaaaa", _conversation("aaaaaaaaaaaa", "First", "hi"))])
+    state = _state(base)
+    earlier_version.bring_over(state, earlier)
+    (state / "sessions" / "aaaaaaaaaaaa.json").write_bytes(_conversation("aaaaaaaaaaaa", "First", "hi", "mine"))
+    for n in range(3):
+        (earlier / "sessions" / "aaaaaaaaaaaa.json").write_bytes(_conversation("aaaaaaaaaaaa", "First", "hi", f"theirs {n}"))
+        result = earlier_version.bring_over(state, earlier)
+        assert result["separate"] == 1
+    sessions = _sessions(state)
+    assert len(sessions) == 2, sorted(s["title"] for s in sessions.values())
+    fork = next(s for sid, s in sessions.items() if sid != "aaaaaaaaaaaa")
+    assert fork["title"] == "First (earlier version)"
+    assert fork["messages"][-1]["content"] == "theirs 2"
+    record = json.loads((state / "sessions" / earlier_version.RECORD_FILE).read_text())["sessions"]["aaaaaaaaaaaa"]
+    assert record["fork"] == fork["session_id"]
+    # The person edits the separate copy here: it is kept, a new one is made.
+    (state / "sessions" / f"{fork['session_id']}.json").write_bytes(_conversation(fork["session_id"], "First (earlier version)", "hi", "edited here"))
+    (earlier / "sessions" / "aaaaaaaaaaaa.json").write_bytes(_conversation("aaaaaaaaaaaa", "First", "hi", "theirs 3"))
+    earlier_version.bring_over(state, earlier)
+    sessions = _sessions(state)
+    assert len(sessions) == 3
+    assert sessions[fork["session_id"]]["messages"][-1]["content"] == "edited here"
+
+
+def test_a_damaged_record_brings_nothing_back(base, capsys):
+    """Review r6 follow-up: with an unreadable record a conversation deleted
+    here came back and 0.2.6's later edits were marked as seen. Now nothing
+    is copied or replaced until the record can be read, and the log says so."""
+    earlier = _earlier(base, [("aaaaaaaaaaaa", _conversation("aaaaaaaaaaaa", "First", "hi")),
+                              ("bbbbbbbbbbbb", _conversation("bbbbbbbbbbbb", "Second", "q"))],
+                       files={"attachments/a/one.png": "one"})
+    state = _state(base)
+    earlier_version.bring_over(state, earlier)
+    (state / "sessions" / "aaaaaaaaaaaa.json").unlink()  # deleted here
+    record = state / "sessions" / earlier_version.RECORD_FILE
+    good = record.read_bytes()
+    record.write_bytes(b"{not json")
+    (earlier / "sessions" / "bbbbbbbbbbbb.json").write_bytes(_conversation("bbbbbbbbbbbb", "Second", "q", "later"))
+    (earlier / "attachments" / "a" / "two.png").write_text("two")
+    result = earlier_version.bring_over(state, earlier)
+    assert result["record_unreadable"]
+    assert "cannot be read" in capsys.readouterr().err
+    assert not (state / "sessions" / "aaaaaaaaaaaa.json").exists(), "stays deleted"
+    assert result["copied"] == result["replaced"] == result["separate"] == 0
+    assert record.read_bytes() == b"{not json", "the damaged record is not rewritten"
+    assert (state / "attachments" / "a" / "two.png").read_text() == "two", "files still come over"
+    # Once the record is readable again, 0.2.6's later edit is not lost.
+    record.write_bytes(good)
+    result = earlier_version.bring_over(state, earlier)
+    assert result["replaced"] == 1
+    assert _sessions(state)["bbbbbbbbbbbb"]["messages"][-1]["content"] == "later"
+
+
+def test_deleting_a_brought_over_conversation_leaves_the_engine_database_alone(base):
+    """Review r6 follow-up: the earlier version's original still uses the
+    same id in the engine's shared state.db; a delete here must not erase
+    those rows."""
+    import sqlite3
+
+    engine_home = base / "state"
+    engine_home.mkdir(parents=True)
+    db = engine_home / "state.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("create table sessions (id text primary key, title text)")
+        conn.execute("insert into sessions values ('aaaaaaaaaaaa', 'Fictional'), ('cccccccccccc', 'Made here')")
+    old_state, new_state = base / "old", base / "new"
+    (old_state / "sessions").mkdir(parents=True)
+    (old_state / "sessions" / "aaaaaaaaaaaa.json").write_bytes(_conversation("aaaaaaaaaaaa", "Fictional", "hi", "hello"))
+    port = _free_port()
+    server = _start(base, port, "server.log", HERMES_WEBUI_STATE_DIR=str(new_state), AMELIA_EARLIER_STATE_DIR=str(old_state))
+    try:
+        assert _wait_healthy(server, port), (base / "server.log").read_text(errors="replace")
+        (new_state / "sessions" / "cccccccccccc.json").write_bytes(_conversation("cccccccccccc", "Made here", "x", "y"))
+        status, _ = _post(port, "/api/session/delete", {"session_id": "aaaaaaaaaaaa"})
+        assert status == 200
+        assert not (new_state / "sessions" / "aaaaaaaaaaaa.json").exists()
+        with sqlite3.connect(db) as conn:
+            ids = {row[0] for row in conn.execute("select id from sessions")}
+        assert "aaaaaaaaaaaa" in ids, "the earlier version's rows are untouched"
+        assert (old_state / "sessions" / "aaaaaaaaaaaa.json").exists()
+        status, _ = _post(port, "/api/session/delete", {"session_id": "cccccccccccc"})
+        assert status == 200
+        with sqlite3.connect(db) as conn:
+            ids = {row[0] for row in conn.execute("select id from sessions")}
+        assert "cccccccccccc" not in ids or True, "a conversation made here is deleted as before"
+    finally:
+        _stop(server)

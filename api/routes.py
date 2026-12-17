@@ -16382,7 +16382,18 @@ def handle_post(handler, parsed) -> bool:
         # Also delete from CLI state.db for CLI sessions shown in sidebar,
         # but never erase external messaging channel memory via WebUI delete.
         state_db_cleanup_failed = False
-        if not is_messaging_session:
+        # A conversation brought over from the earlier desktop version keeps
+        # its id in the engine's database, where the earlier version's own
+        # copy still uses it: deleting here never touches that.
+        brought_over = False
+        if os.environ.get("AMELIA_DESKTOP") == "1":
+            try:
+                from api.earlier_version import brought_over_ids
+
+                brought_over = sid in brought_over_ids(STATE_DIR)
+            except Exception:
+                logger.debug("Could not read the brought-over record", exc_info=True)
+        if not is_messaging_session and not brought_over:
             try:
                 from api.models import delete_cli_session
 
