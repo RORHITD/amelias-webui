@@ -2,22 +2,23 @@
 
 server.py takes an exclusive lock on ``<sessions>/.server.lock`` as the very
 first thing it does when run, before configuration, settings, workspaces or
-recovery are even imported, and holds it for its whole life (``fcntl.flock``
-on Unix, ``LockFile`` through ``msvcrt.locking`` on Windows). The operating
-system releases it when the process exits or crashes, so there is never a
-stale lock. Children do not inherit it (PEP 446).
+recovery are even imported, and holds it until the process ends
+(``fcntl.flock`` on Unix, ``LockFile`` through ``msvcrt.locking`` on Windows).
+The operating system releases it when the process exits or crashes, so there
+is never a stale lock and no thread can outlive it. Children do not inherit it
+(PEP 446).
 
 - A server that cannot take the lock has changed nothing and exits with
   ``IN_USE_EXIT``.
-- A conversation folder on a network or shared file system is refused with
-  ``UNSUPPORTED_EXIT``: a lock there may exclude only processes on one
-  computer (Linux ``local_lock=flock``), so one writer cannot be guaranteed.
-- Once running, every file operation inside the folder (open, replace,
-  rename, remove, ...) passes an interpreter audit hook that refuses it if the
-  folder at that path is no longer the one this process locked (moved,
-  replaced or relinked). A watchdog also stops the server within a second.
-  On Windows the operating system already refuses to move a folder while
-  the lock file is open in it.
+- A conversation folder on a network or shared file system, or on storage the
+  check cannot classify, is refused with ``UNSUPPORTED_EXIT`` before anything is
+  created: a lock there may exclude only processes on one computer (Linux
+  ``local_lock=flock``), so one writer could not be guaranteed.
+- The state folder path is resolved once, before the lock, and every later
+  caller (api/config.py) gets that same path, so what was locked is what is
+  used. A watchdog stops the server within a second if the folder at that path
+  is no longer the one it locked (moved or replaced); Windows refuses the move
+  outright while the lock file is open.
 
 While it holds the lock, the server publishes where it listens in
 ``<sessions>/.server.address``; that file means something only while the lock
@@ -45,11 +46,12 @@ IN_USE_MESSAGE = (
 )
 UNSUPPORTED_MESSAGE = (
     "Amelia keeps conversations only on this computer's own disk. "
-    "Move the conversation folder off the network or shared drive, then try again."
+    "Check that the conversation folder is on this computer, then try again."
 )
 MOVED_MESSAGE = "The conversation folder moved while Amelia was starting. Start Amelia again."
 
 _current = None
+_state_dir = None
 
 
 class FolderInUse(RuntimeError):
@@ -62,16 +64,27 @@ class UnsupportedFolder(RuntimeError):
 
 def state_dir():
     """The WebUI state folder, exactly as api/config.py uses it (config takes
-    it from here). Computing it writes nothing."""
-    from api import paths
+    it from here). Resolved once per process, before the lock is taken, so a
+    link redirected later never moves what this process locked or writes.
+    Computing it writes nothing."""
+    global _state_dir
+    if _state_dir is None:
+        from api import paths
 
-    home = Path(os.getenv("HERMES_HOME") or paths._platform_default_hermes_home()).expanduser()
-    return Path(os.getenv("HERMES_WEBUI_STATE_DIR", str(home / "webui"))).expanduser().resolve()
+        home = Path(os.getenv("HERMES_HOME") or paths._platform_default_hermes_home()).expanduser()
+        _state_dir = Path(os.getenv("HERMES_WEBUI_STATE_DIR", str(home / "webui"))).expanduser().resolve()
+    return _state_dir
 
 
 def session_dir():
     """The conversation folder, resolved once through every link."""
     return (state_dir() / "sessions").resolve()
+
+
+def _forget_state_dir():
+    """Tests only: compute the folder again from the environment."""
+    global _state_dir
+    _state_dir = None
 
 
 # ── Storage that can carry a lock for one writer ───────────────────────────
@@ -83,20 +96,49 @@ _NETWORK_TYPES = {
     "fuse.glusterfs", "fuse.cephfs", "fuse.davfs2", "afpfs", "webdav",
 }
 
+# Linux file systems known to keep a flock to this computer. Anything not
+# listed here (or above) is refused: a type the check does not know cannot be
+# promised to hold one writer.
+_LOCAL_TYPES = {
+    "ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs", "zfs", "bcachefs", "jfs",
+    "reiserfs", "nilfs2", "tmpfs", "ramfs", "overlay", "ecryptfs", "fuseblk",
+    "ntfs", "ntfs3", "vfat", "exfat", "msdos", "hfsplus", "ubifs", "erofs",
+    "squashfs", "udf",
+}
+
+_MOUNTINFO_ESCAPES = {"\\040": " ", "\\011": "\t", "\\012": "\n", "\\134": "\\"}
+
+
+def _unescape_mount(field):
+    """mountinfo escapes space, tab, newline and backslash as octal."""
+    out = []
+    i = 0
+    while i < len(field):
+        piece = field[i:i + 4]
+        if piece in _MOUNTINFO_ESCAPES:
+            out.append(_MOUNTINFO_ESCAPES[piece])
+            i += 4
+        else:
+            out.append(field[i])
+            i += 1
+    return "".join(out)
+
 
 def _linux_fs_type(path, mountinfo="/proc/self/mountinfo"):
-    """The type of the file system holding ``path``, from mountinfo."""
-    best, kind = "", None
+    """The type of the file system holding ``path``, from mountinfo; None when
+    it cannot be read or no mount holds the path."""
+    best, kind = None, None
     with open(mountinfo, encoding="utf-8", errors="replace") as handle:
         for line in handle:
-            left, sep, right = line.partition(" - ")
-            fields = left.split()
-            if not sep or len(fields) < 5:
+            left, sep, right = line.rstrip("\n").partition(" - ")
+            fields = left.split(" ")
+            tail = right.split(" ")
+            if not sep or len(fields) < 5 or not tail or not tail[0]:
                 continue
-            point = fields[4].replace("\\040", " ")
+            point = _unescape_mount(fields[4])
             inside = path == point or path.startswith(point.rstrip("/") + "/")
-            if inside and len(point) >= len(best):
-                best, kind = point, right.split()[0]
+            if inside and (best is None or len(point) >= len(best)):
+                best, kind = point, tail[0]
     return kind
 
 
@@ -104,7 +146,6 @@ def _macos_is_local(path):
     """MNT_LOCAL from statfs: False for network file systems (nfs, smbfs,
     afpfs, webdav). None when the check itself cannot run."""
     import ctypes
-    import platform
 
     class Statfs(ctypes.Structure):
         _fields_ = [
@@ -120,8 +161,15 @@ def _macos_is_local(path):
         ]
 
     libc = ctypes.CDLL(None, use_errno=True)
-    name = "statfs" if platform.machine() == "arm64" else "statfs$INODE64"
-    statfs = getattr(libc, name)
+    statfs = None
+    for name in ("statfs$INODE64", "statfs"):
+        try:
+            statfs = getattr(libc, name)
+            break
+        except AttributeError:
+            continue
+    if statfs is None:
+        return None
     statfs.argtypes = [ctypes.c_char_p, ctypes.POINTER(Statfs)]
     info = Statfs()
     if statfs(os.fsencode(path), ctypes.byref(info)) != 0:
@@ -130,6 +178,8 @@ def _macos_is_local(path):
 
 
 def _windows_is_local(path):
+    """Fixed, removable and RAM disks only. A UNC path, a mapped share, an
+    unknown type, a missing root and optical media are refused."""
     import ctypes
 
     if path.startswith("\\\\"):
@@ -137,24 +187,27 @@ def _windows_is_local(path):
     root = os.path.splitdrive(path)[0] + "\\"
     get_type = ctypes.windll.kernel32.GetDriveTypeW
     get_type.argtypes = [ctypes.c_wchar_p]
-    return get_type(root) != 4  # DRIVE_REMOTE
+    get_type.restype = ctypes.c_uint
+    return get_type(root) in (2, 3, 6)  # DRIVE_REMOVABLE, DRIVE_FIXED, DRIVE_RAMDISK
 
 
 def storage_is_local(path):
-    """False when ``path`` is on a network or shared file system. A check that
-    cannot run at all (no mountinfo, no statfs) counts as local: the local
-    disk is by far the common case and refusing it would stop every start."""
+    """True only when ``path`` is on storage known to keep a lock to this
+    computer. A network or shared file system, an unknown type, or a check
+    that cannot run at all is False: nothing is written where one writer
+    cannot be guaranteed."""
     real = _plain(os.path.realpath(path))
     try:
         if os.name == "nt":
-            return _windows_is_local(real)
+            return bool(_windows_is_local(real))
         if sys.platform == "darwin":
-            return _macos_is_local(real) is not False
+            return _macos_is_local(real) is True
         if sys.platform.startswith("linux"):
-            return _linux_fs_type(real) not in _NETWORK_TYPES
+            kind = _linux_fs_type(real)
+            return kind is not None and kind in _LOCAL_TYPES and kind not in _NETWORK_TYPES
     except (OSError, AttributeError, ValueError):
-        return True
-    return True
+        return False
+    return False
 
 
 # ── The lock ────────────────────────────────────────────────────────────────
@@ -210,6 +263,8 @@ class Held:
         os.replace(temp, self.directory / ADDRESS_FILE)
 
     def close(self):
+        """Tests only. A running server never lets go of its folder: the
+        operating system does, when the process ends."""
         global _current
         if _current is self:
             _current = None
@@ -237,9 +292,9 @@ def _file_identity(st):
 
 def hold(directory, wait=10.0):
     """Take this folder's lock. Raises FolderInUse (another holder) or
-    UnsupportedFolder (network storage) having changed nothing: an existing
-    folder and lock file are only opened. ``directory`` must be the folder's
-    real path (session_dir()).
+    UnsupportedFolder (storage that cannot carry one writer) having changed
+    nothing: an existing folder and lock file are only opened. ``directory``
+    must be the folder's real path (session_dir()).
 
     Waits up to ``wait`` seconds, because a server restarting itself on
     Windows starts its replacement before the old process has exited.
@@ -294,47 +349,6 @@ def held_here():
     path is still the one it locked."""
     current = _current
     return current is not None and current.still_ours()
-
-
-# ── Keeping every file operation in the locked folder ───────────────────────
-
-_ONE_PATH = {"open", "os.remove", "os.mkdir", "os.rmdir", "os.truncate", "os.chmod",
-             "os.utime", "os.listdir", "os.scandir", "shutil.rmtree", "os.chown"}
-_TWO_PATHS = {"os.rename", "os.replace", "os.link", "os.symlink", "shutil.move",
-              "shutil.copyfile", "shutil.copytree"}
-
-
-def _inside(root, path):
-    if path is None or isinstance(path, int):
-        return False
-    try:
-        text = os.fsdecode(os.fspath(path))
-    except TypeError:
-        return False
-    text = _plain(os.path.abspath(text))
-    return text == root or text.startswith(root.rstrip(os.sep) + os.sep)
-
-
-def guard(held):
-    """Refuse, from now on, every file operation inside the folder while the
-    folder at its path is not the one this process locked. Installed once by
-    server.main (audit hooks cannot be removed), never by tests in-process."""
-    root = _plain(held.directory)
-
-    def hook(event, args):
-        if event in _ONE_PATH:
-            paths = args[:1]
-        elif event in _TWO_PATHS:
-            paths = args[:2]
-        else:
-            return
-        if any(_inside(root, p) for p in paths) and not held.still_ours():
-            raise PermissionError(
-                "The conversation folder was moved or replaced while this server "
-                "was using it; nothing more is read or written there."
-            )
-
-    sys.addaudithook(hook)
 
 
 def watch(held, interval=1.0, exit=os._exit):

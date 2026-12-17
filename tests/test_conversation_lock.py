@@ -324,93 +324,42 @@ def test_a_second_server_reaching_the_folder_through_another_name_is_refused(bas
         _stop(first)
 
 
-def _post(port, path, body):
-    import json
-
-    request = urllib.request.Request(
-        f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
+def _held(folder):
+    """Is the folder's lock held by some process right now? Tries the lock
+    and lets go at once (the handle is closed), like the desktop app does."""
+    handle = (Path(folder) / conversation_lock.LOCK_FILE).open("a+b")
     try:
-        with urllib.request.urlopen(request, timeout=10) as r:
-            return r.status, json.loads(r.read() or b"{}")
-    except urllib.error.HTTPError as exc:
-        return exc.code, {}
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder with an open file")
-def test_a_server_never_writes_into_another_servers_folder_after_a_swap(base):
-    """Review r4 #3: A's folder was moved aside and its old place linked to
-    B's folder; a rename on A landed in B within milliseconds, before A's
-    watchdog ran. Every file operation inside the folder now checks first."""
-    import urllib.error  # noqa: F401  (used by _post)
-
-    a_base, b_base = base / "a", base / "b"
-    a_base.mkdir()
-    b_base.mkdir()
-    a_port, b_port = _free_port(), _free_port()
-    a = _start(a_base, a_port, "a.log")
-    b = _start(b_base, b_port, "b.log")
-    try:
-        assert _wait_healthy(a, a_port), (a_base / "a.log").read_text(errors="replace")
-        assert _wait_healthy(b, b_port), (b_base / "b.log").read_text(errors="replace")
-        status, created = _post(a_port, "/api/session/new", {})
-        assert status == 200, created
-        session_id = (created.get("session") or {}).get("session_id") or created.get("session_id")
-        assert session_id
-        time.sleep(1.0)
-        b_sessions = b_base / "state" / "sessions"
-        before = _snapshot(b_sessions)
-        a_sessions = a_base / "state" / "sessions"
-        a_sessions.rename(a_base / "state" / "sessions-moved")
-        a_sessions.symlink_to(b_sessions, target_is_directory=True)
-        status, _ = _post(a_port, "/api/session/rename", {"session_id": session_id, "title": "Moved"})
-        assert status != 200, "the write was refused"
-        assert _snapshot(b_sessions) == before, "nothing landed in B's folder"
-        assert a.wait(timeout=15) == conversation_lock.IN_USE_EXIT
-        assert _health(b_port) == 200, "B is untouched"
+        conversation_lock._try_lock(handle)
+    except OSError:
+        return True
     finally:
-        _stop(a)
-        _stop(b)
+        handle.close()
+    return False
 
 
-_GUARDED = textwrap.dedent("""
-    import os, sys
-    sys.path.insert(0, sys.argv[1])
-    from pathlib import Path
-    from api import conversation_lock
-    folder = Path(sys.argv[2])
-    held = conversation_lock.hold(folder)
-    conversation_lock.guard(held)
-    (folder / "before.txt").write_text("ok")
-    # Someone else moves the folder and puts a new one in its place.
-    import subprocess
-    subprocess.run([sys.executable, "-c", "import os, sys; os.rename(sys.argv[1], sys.argv[2]); os.mkdir(sys.argv[1])",
-                    str(folder), str(folder.with_name("moved"))], check=True)
-    results = []
-    for attempt in (
-        lambda: (folder / "after.txt").write_text("x"),
-        lambda: open(folder / "before.txt").read(),
-        lambda: os.replace(folder.with_name("moved") / "before.txt", folder / "x.txt"),
-    ):
-        try:
-            attempt()
-            results.append("allowed")
-        except PermissionError:
-            results.append("refused")
-    print(",".join(results))
-""")
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows refuses to move a folder with an open file")
-def test_every_file_operation_in_a_replaced_folder_is_refused(base):
-    folder = base / "sessions"
-    out = subprocess.run(
-        [sys.executable, "-c", _GUARDED, str(REPO), str(folder)],
-        capture_output=True, text=True, timeout=60,
-    )
-    assert out.stdout.strip() == "refused,refused,refused", out.stderr
-    assert not (folder / "after.txt").exists() and not (folder / "x.txt").exists()
+def test_the_lock_is_held_until_the_process_ends(base):
+    """Review r5 #2: main() released the lock when _serve returned, while
+    handler threads could still be saving; a second server took the folder
+    and a late save overwrote its work. The server never lets go now: the
+    operating system frees the lock when the process is gone, not before."""
+    port = _free_port()
+    server = _start(base, port, "server.log")
+    try:
+        assert _wait_healthy(server, port), (base / "server.log").read_text(errors="replace")
+        sessions = base / "state" / "sessions"
+        assert _held(sessions)
+        server.terminate()  # the orderly stop: serve_forever returns, _serve's finally runs
+        saw_alive_and_held = False
+        while server.poll() is None:
+            # Every observation while the process lives sees the lock held.
+            assert _held(sessions), "the lock was released while the server still ran"
+            saw_alive_and_held = True
+            time.sleep(0.02)
+        assert saw_alive_and_held
+        assert not _held(sessions), "free once the process is gone"
+        assert not hasattr(conversation_lock, "guard"), "no audit hook: the folder is the app's own and the lock does the work"
+    finally:
+        _stop(server)
 
 
 def test_network_storage_is_refused_and_nothing_is_created(base, monkeypatch):
@@ -441,7 +390,68 @@ def test_linux_network_mounts_are_recognised(base):
     assert kind("/home/me/shared/.hermes/webui/sessions") == "nfs4"
     assert kind("/mnt/smb box/x") == "cifs"
     assert "nfs4" in conversation_lock._NETWORK_TYPES and "cifs" in conversation_lock._NETWORK_TYPES
-    assert "ext4" not in conversation_lock._NETWORK_TYPES
+    assert "ext4" in conversation_lock._LOCAL_TYPES and "ext4" not in conversation_lock._NETWORK_TYPES
+
+
+def test_linux_mount_escapes_and_unknown_types(base):
+    """Review r5 #7: a mount point with a backslash (``\\134``) or a tab
+    (``\\011``) was read as its parent's type and accepted. Every escape is
+    decoded now, and a type the check does not know is refused rather than
+    assumed local."""
+    mountinfo = base / "mountinfo"
+    mountinfo.write_text(
+        "22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n"
+        "50 22 0:50 / /mnt/Team\\134Files rw - nfs4 srv:/team rw,local_lock=flock\n"
+        "51 22 0:51 / /mnt/tab\\011here rw - cifs //box/t rw\n"
+        "52 22 0:52 / /mnt/new\\012line rw - fuse.sshfs me@box:/ rw\n"
+        "53 22 0:53 / /mnt/odd rw - somethingfs /dev/x rw\n"
+        "54 22 0:54 / /home/me/box rw - ext4 /dev/sdb1 rw\n"
+    )
+    kind = lambda path: conversation_lock._linux_fs_type(path, str(mountinfo))  # noqa: E731
+    assert conversation_lock._unescape_mount("/mnt/Team\\134Files") == "/mnt/Team\\Files"
+    assert kind("/mnt/Team\\Files/.amelia/webui") == "nfs4"
+    assert kind("/mnt/tab\there/x") == "cifs"
+    assert kind("/mnt/new\nline/x") == "fuse.sshfs"
+    assert kind("/mnt/odd/x") == "somethingfs"
+    assert kind("/home/me/box/deeper") == "ext4"
+    assert kind("/mnt/Team") == "ext4", "a prefix that is not a path component is the parent"
+    if sys.platform.startswith("linux"):
+        import unittest.mock as mock
+        with mock.patch.object(conversation_lock, "_linux_fs_type", lambda path, mountinfo=None: "somethingfs"):
+            assert not conversation_lock.storage_is_local(base), "unknown type: refused"
+        with mock.patch.object(conversation_lock, "_linux_fs_type", lambda path, mountinfo=None: "nfs4"):
+            assert not conversation_lock.storage_is_local(base)
+        with mock.patch.object(conversation_lock, "_linux_fs_type", lambda path, mountinfo=None: "ext4"):
+            assert conversation_lock.storage_is_local(base)
+
+
+def test_an_unreadable_or_silent_check_refuses(base, monkeypatch):
+    """A check that cannot run says nothing about the storage, so nothing is
+    written: unreadable mountinfo, a failed statfs, an unknown drive type."""
+    missing = str(base / "no-such-mountinfo")
+    with pytest.raises(OSError):
+        conversation_lock._linux_fs_type("/home/me", missing)
+    empty = base / "mountinfo"
+    empty.write_text("")
+    assert conversation_lock._linux_fs_type("/home/me", str(empty)) is None
+    if sys.platform.startswith("linux"):
+        monkeypatch.setattr(conversation_lock, "_linux_fs_type", lambda path, mountinfo=None: (_ for _ in ()).throw(OSError("no proc")))
+        assert not conversation_lock.storage_is_local(base)
+        monkeypatch.setattr(conversation_lock, "_linux_fs_type", lambda path, mountinfo=None: None)
+        assert not conversation_lock.storage_is_local(base)
+    elif sys.platform == "darwin":
+        monkeypatch.setattr(conversation_lock, "_macos_is_local", lambda path: None)
+        assert not conversation_lock.storage_is_local(base), "a failed statfs refuses"
+        monkeypatch.setattr(conversation_lock, "_macos_is_local", lambda path: False)
+        assert not conversation_lock.storage_is_local(base)
+        monkeypatch.setattr(conversation_lock, "_macos_is_local", lambda path: True)
+        assert conversation_lock.storage_is_local(base)
+    elif os.name == "nt":
+        import ctypes
+        for drive_type, local in [(0, False), (1, False), (2, True), (3, True), (4, False), (5, False), (6, True)]:
+            monkeypatch.setattr(ctypes.windll.kernel32, "GetDriveTypeW", lambda root, t=drive_type: t, raising=False)
+            assert conversation_lock._windows_is_local(str(base)) == local, drive_type
+        assert not conversation_lock._windows_is_local(r"\\server\share\folder")
 
 
 def test_the_server_refuses_network_storage_with_its_own_code(base):

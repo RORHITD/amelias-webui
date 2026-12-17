@@ -531,7 +531,7 @@ _SERVER_REFUSALS = {
     ),
     FOLDER_UNSUPPORTED_EXIT: (
         "Amelia keeps conversations only on this computer's own disk. "
-        "Move the conversation folder off the network or shared drive, then try again."
+        "Check that the conversation folder is on this computer, then try again."
     ),
 }
 

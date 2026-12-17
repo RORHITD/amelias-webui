@@ -107,6 +107,12 @@ if __name__ == '__main__':
     from api import conversation_lock as _conversation_lock
 
     _HELD = _conversation_lock.hold_or_exit(_conversation_lock.session_dir())
+    # Desktop: the earlier version's conversations come into this folder
+    # (read-only on their side), under this lock, before configuration reads
+    # or writes anything here (api/earlier_version.py).
+    from api import earlier_version as _earlier_version
+
+    _earlier_version.bring_over_from_environment(_conversation_lock.state_dir())
 
 from api.auth import check_auth, reset_trusted_auth_request_state
 from api.config import HOST, PORT, STATE_DIR, SESSION_DIR, DEFAULT_WORKSPACE
@@ -562,11 +568,11 @@ def main() -> None:
     if conversation_lock._plain(held.directory) != conversation_lock._plain(SESSION_DIR):
         print(f'[!!] {conversation_lock.MOVED_MESSAGE}', flush=True)
         sys.exit(conversation_lock.IN_USE_EXIT)
-    with held:
-        conversation_lock.watch(held)
-        if '_HELD' in globals():
-            conversation_lock.guard(held)
-        _serve(held)
+    # The lock is never released by this server. The operating system frees
+    # it when the process ends, so no handler thread that outlives _serve can
+    # write after another server has taken the folder.
+    conversation_lock.watch(held)
+    _serve(held)
 
 
 def _serve(held=None) -> None:

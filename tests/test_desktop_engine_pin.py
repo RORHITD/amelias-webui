@@ -73,6 +73,12 @@ def test_conversation_lock_prevents_recovery_until_the_owner_exits(monkeypatch, 
 
     server.main()
     serve.assert_called_once()
+    # Handover r6 (review r5 #2): main() never lets go of the folder once
+    # _serve returns; the operating system does when the process ends. In
+    # this process the test releases it so later tests start free.
+    assert conversation_lock.held_here(), "the lock outlives _serve"
+    conversation_lock._current.close()
+    assert not conversation_lock.held_here()
 
 
 def test_untested_engine_override_still_skips_repair(monkeypatch, tmp_path):
