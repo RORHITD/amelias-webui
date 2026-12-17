@@ -106,12 +106,6 @@ if __name__ == '__main__':
     # it (api/conversation_lock.py).
     from api import conversation_lock as _conversation_lock
 
-    # Desktop: everything this server creates is the person's alone (files
-    # 0600, folders 0700), as the earlier version's engine home was. The
-    # folder itself is made private by hold(); this keeps every later write
-    # (settings, index, conversations) private too.
-    if os.environ.get("AMELIA_DESKTOP") == "1" and os.name != "nt":
-        os.umask(0o077)
     _HELD = _conversation_lock.hold_or_exit(_conversation_lock.session_dir())
     # Desktop: the earlier version's conversations come into this folder
     # (read-only on their side), under this lock, before configuration reads
@@ -119,6 +113,11 @@ if __name__ == '__main__':
     from api import earlier_version as _earlier_version
 
     _earlier_version.bring_over_from_environment(_conversation_lock.state_dir())
+    # Desktop: the state folder and every file in it are the person's alone
+    # (0700/0600). Files the server writes are created so (api/private_files);
+    # this tightens anything older. Never the person's projects, never a
+    # process-wide umask.
+    _earlier_version.tighten_state_folder(_conversation_lock.state_dir())
 
 from api.auth import check_auth, reset_trusted_auth_request_state
 from api.config import HOST, PORT, STATE_DIR, SESSION_DIR, DEFAULT_WORKSPACE

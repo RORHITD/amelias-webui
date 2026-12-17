@@ -1,4 +1,5 @@
 """Hermes Web UI -- Session model and in-memory session store."""
+from api import private_files
 import collections
 import copy
 import datetime
@@ -412,7 +413,7 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
             _payload = json.dumps(entries, ensure_ascii=False, indent=2)
 
             try:
-                with open(_tmp, 'w', encoding='utf-8') as f:
+                with private_files.open_state(_tmp, 'w', encoding='utf-8') as f:
                     f.write(_payload)
                     f.flush()
                     os.fsync(f.fileno())
@@ -459,7 +460,7 @@ def _write_session_index(updates=None, *, session_dir: Path | None = None, sessi
             _payload = json.dumps(existing, ensure_ascii=False, indent=2)
 
             try:
-                with open(_tmp, 'w', encoding='utf-8') as f:
+                with private_files.open_state(_tmp, 'w', encoding='utf-8') as f:
                     f.write(_payload)
                     f.flush()
                     os.fsync(f.fileno())
@@ -506,7 +507,7 @@ def prune_session_from_index(session_id: str) -> None:
                 _payload = json.dumps(pruned, ensure_ascii=False, indent=2)
 
             try:
-                with open(_tmp, 'w', encoding='utf-8') as f:
+                with private_files.open_state(_tmp, 'w', encoding='utf-8') as f:
                     f.write(_payload)
                     f.flush()
                     os.fsync(f.fileno())
@@ -639,7 +640,7 @@ def _save_webui_zero_message_orphan_tombstone(ids) -> None:
         _tmp = p.with_suffix(
             f'.tmp.{os.getpid()}.{threading.current_thread().ident}'
         )
-        with open(_tmp, 'w', encoding='utf-8') as f:
+        with private_files.open_state(_tmp, 'w', encoding='utf-8') as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
@@ -768,7 +769,7 @@ def _save_webui_deleted_session_tombstone(ids) -> None:
         _tmp = p.with_suffix(
             f'.tmp.{os.getpid()}.{threading.current_thread().ident}'
         )
-        with open(_tmp, 'w', encoding='utf-8') as f:
+        with private_files.open_state(_tmp, 'w', encoding='utf-8') as f:
             json.dump(payload, f, ensure_ascii=False, indent=2)
             f.flush()
             os.fsync(f.fileno())
@@ -1494,7 +1495,7 @@ class Session:
                         bak_tmp = bak_path.with_suffix(
                             f'.bak.tmp.{os.getpid()}.{threading.current_thread().ident}'
                         )
-                        with open(bak_tmp, 'w', encoding='utf-8') as bf:
+                        with private_files.open_state(bak_tmp, 'w', encoding='utf-8') as bf:
                             bf.write(existing_text)
                             bf.flush()
                             os.fsync(bf.fileno())
@@ -1510,7 +1511,7 @@ class Session:
 
         tmp = self.path.with_suffix(f'.tmp.{os.getpid()}.{threading.current_thread().ident}')
         try:
-            with open(tmp, 'w', encoding='utf-8') as f:
+            with private_files.open_state(tmp, 'w', encoding='utf-8') as f:
                 f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
@@ -5669,7 +5670,7 @@ def persist_recovered_workspace_binding(
                 f".tmp.{os.getpid()}.{threading.current_thread().ident}"
             )
             try:
-                with open(tmp, "w", encoding="utf-8") as handle:
+                with private_files.open_state(tmp, "w", encoding="utf-8") as handle:
                     json.dump(payload, handle, ensure_ascii=False, indent=2)
                     handle.flush()
                     os.fsync(handle.fileno())
@@ -6595,7 +6596,7 @@ def load_projects(*, _migrate: bool = True) -> list:
 
 def save_projects(projects) -> None:
     """Write project list to disk."""
-    PROJECTS_FILE.write_text(json.dumps(projects, ensure_ascii=False, indent=2), encoding='utf-8')
+    private_files.write_state_text(PROJECTS_FILE, json.dumps(projects, ensure_ascii=False, indent=2))
 
 
 CRON_PROJECT_NAME = 'Cron Jobs'

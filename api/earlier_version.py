@@ -57,9 +57,17 @@ import json
 import os
 import stat
 import sys
+import threading
+import time
 import uuid
 from pathlib import Path
 
+# The copy never keeps the server from starting: an earlier folder that does
+# not answer within REACH_SECONDS (an unmounted or hung volume) is skipped for
+# this start, and a copy still running after COPY_SECONDS stops and goes on
+# at the next start (the record makes that safe).
+REACH_SECONDS = 10.0
+COPY_SECONDS = 120.0
 RECORD_FILE = "_brought_over.json"
 RECORD_VERSION = 2
 SEPARATE_SUFFIX = " (earlier version)"
@@ -107,11 +115,49 @@ def _same_folder(a, b):
 
 # ── Private files and folders ───────────────────────────────────────────────
 
+_modes_apply = None
+_mode_note_printed = False
+
+
+def _note_modes(where, exc=None):
+    """Say once that this storage keeps no mode bits (FAT, exFAT, NTFS on a
+    Mac) or refuses them; the folder is then only as private as the disk."""
+    global _modes_apply, _mode_note_printed
+    _modes_apply = False
+    if not _mode_note_printed:
+        _mode_note_printed = True
+        reason = f" ({exc})" if exc else ""
+        print(
+            f"[!!] Amelia could not make {where} private to you{reason}. "
+            "This disk keeps no file permissions, so Amelia's folder is only as private as the disk itself.",
+            file=sys.stderr, flush=True,
+        )
+
+
+def _set_mode(path, mode):
+    """chmod, checking that the mode stuck. Returns False (and notes it once)
+    when this storage does not keep modes; raises nothing."""
+    global _modes_apply
+    if os.name == "nt" or _modes_apply is False:
+        return False
+    try:
+        os.chmod(path, mode)
+        stuck = stat.S_IMODE(os.stat(path).st_mode) == mode
+    except OSError as exc:
+        _note_modes(path, exc)
+        return False
+    if not stuck:
+        _note_modes(path)
+        return False
+    _modes_apply = True
+    return True
+
+
 def make_private_dir(path):
     """Create ``path`` and its missing parents owner-only (0700), and tighten
     ``path`` itself to 0700 when it already existed. Folders that already
-    existed above it are left as they are. Raises OSError when a mode cannot
-    be set."""
+    existed above it are left as they are. A disk that keeps no modes is
+    noted once; only a folder that cannot be created raises."""
     path = Path(path)
     missing = []
     current = path
@@ -120,12 +166,32 @@ def make_private_dir(path):
         current = current.parent
     for folder in reversed(missing):
         os.mkdir(folder, DIR_MODE)
-        if os.name != "nt":
-            os.chmod(folder, DIR_MODE)
-    if os.name != "nt":
-        os.chmod(path, DIR_MODE)
-        if stat.S_IMODE(os.stat(path).st_mode) != DIR_MODE:
-            raise PermissionError(f"could not make {path} private")
+        _set_mode(folder, DIR_MODE)
+    _set_mode(path, DIR_MODE)
+
+
+def tighten_state_folder(state):
+    """Desktop: every folder under the state folder 0700 and every file 0600,
+    except the person's own ``workspace`` folder. Best effort, once per
+    start; a disk without modes is noted once."""
+    if os.environ.get("AMELIA_DESKTOP") != "1" or os.name == "nt":
+        return
+    state = Path(state)
+    if not state.is_dir():
+        return
+    _set_mode(state, DIR_MODE)
+    for root, dirs, files in os.walk(state):
+        if _modes_apply is False:
+            return
+        dirs[:] = [d for d in dirs if not (Path(root) == state and d == "workspace")]
+        for name in dirs:
+            folder = Path(root) / name
+            if not folder.is_symlink():
+                _set_mode(folder, DIR_MODE)
+        for name in files:
+            file = Path(root) / name
+            if not file.is_symlink() and file.is_file():
+                _set_mode(file, FILE_MODE)
 
 
 def _write_private(target, data):
@@ -141,10 +207,10 @@ def _write_private(target, data):
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
-        if os.name != "nt":
+        if os.name != "nt" and _modes_apply is not False:
+            # Created 0600 above; a chmod that fails outright means the file
+            # may be readable by others: it is not left behind.
             os.chmod(temp, FILE_MODE)
-            if stat.S_IMODE(os.stat(temp).st_mode) != FILE_MODE:
-                raise PermissionError(f"could not make {temp.name} private")
         os.replace(temp, target)
     except BaseException:
         try:
@@ -249,14 +315,21 @@ def _bring_over_files(source, target, rel, files, result):
                 continue
             src_stamp = _stamp(entry.stat(follow_symlinks=False))
             recorded = files.get(path)
+            if recorded is not None and not isinstance(recorded, dict):
+                recorded = {}
             dest = target / name
             here = os.lstat(dest) if os.path.lexists(dest) else None
             if here is not None and recorded is None:
                 continue  # already here, never brought over: the person's
+            if here is None and recorded is not None:
+                continue  # brought over once and deleted here: stays deleted
             if here is not None and recorded.get("src") == src_stamp:
                 continue  # unchanged there
             if here is not None and recorded.get("dst") != _stamp(here):
                 continue  # changed here: never overwritten
+            if result["deadline"] is not None and time.monotonic() > result["deadline"]:
+                result["out_of_time"] = True
+                return
             read = _read_stable(Path(entry.path))
             if read is None:
                 result["unstable"] += 1
@@ -343,6 +416,9 @@ def _bring_over_sessions(old_sessions, new_sessions, first_start, record, result
             continue
         if _engine_scratch(name) or not name.endswith(".json"):
             continue
+        if result["deadline"] is not None and time.monotonic() > result["deadline"]:
+            result["out_of_time"] = True
+            return
         if name.startswith("_"):
             # Bookkeeping this version then keeps itself (deleted-session
             # tombstones and the like): once, so a conversation deleted in the
@@ -415,18 +491,47 @@ def _fresh_result():
     return {
         "copied": 0, "replaced": 0, "separate": 0, "skipped": 0, "unstable": 0,
         "bookkeeping": 0, "files": 0, "first_start": False, "index_reset": False,
-        "changed": False, "record_unreadable": False,
+        "changed": False, "record_unreadable": False, "unreachable": False,
+        "out_of_time": False, "deadline": None,
     }
 
 
-def bring_over(state, earlier):
+def _reachable(folder, seconds=REACH_SECONDS):
+    """Does the earlier folder answer a directory listing within ``seconds``?
+    Asked on a thread, so a hung volume costs the start at most ``seconds``."""
+    answer = []
+
+    def probe():
+        try:
+            answer.append(Path(folder).is_dir() and os.scandir(folder) is not None)
+        except OSError:
+            answer.append(False)
+
+    thread = threading.Thread(target=probe, name="earlier-folder-probe", daemon=True)
+    thread.start()
+    thread.join(seconds)
+    return bool(answer) and answer[0]
+
+
+def bring_over(state, earlier, seconds=COPY_SECONDS):
     """Bring the earlier version's files into ``state`` from ``earlier``
     following the rules above. Returns what happened. Writes only inside
-    ``state``, privately; never raises for a damaged earlier folder."""
+    ``state``, privately; never raises for a damaged earlier folder; never
+    takes longer than about ``seconds`` (what is left waits for the next
+    start) and skips an earlier folder that does not answer."""
     state, earlier = Path(state), Path(earlier)
     result = _fresh_result()
+    if not _reachable(earlier):
+        result["unreachable"] = True
+        print(
+            f"[!!] The earlier version's folder {earlier} did not answer; its conversations "
+            "will be brought over at a later start.",
+            file=sys.stderr, flush=True,
+        )
+        return result
     if not earlier.is_dir() or (state.exists() and _same_folder(state, earlier)):
         return result
+    result["deadline"] = time.monotonic() + seconds if seconds else None
     new_sessions = state / "sessions"
     old_sessions = earlier / "sessions"
     record_path = new_sessions / RECORD_FILE
@@ -478,17 +583,14 @@ def bring_over(state, earlier):
             result["index_reset"] = True
         except OSError:
             pass
+    if result["out_of_time"]:
+        print(
+            "[!!] Bringing the earlier version's conversations over took longer than "
+            f"{int(seconds)} seconds; the rest comes over at the next start.",
+            file=sys.stderr, flush=True,
+        )
+    result.pop("deadline", None)
     return result
-
-
-def brought_over_ids(state):
-    """The ids of conversations brought over from the earlier version (the
-    earlier version's own copies still use the same ids in the engine's
-    database). Empty when there is no readable record."""
-    try:
-        return set(_load_record(Path(state) / "sessions" / RECORD_FILE)["sessions"])
-    except (RecordUnreadable, OSError):
-        return set()
 
 
 def bring_over_from_environment(state):

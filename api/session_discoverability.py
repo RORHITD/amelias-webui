@@ -9,6 +9,7 @@ places that decide whether a session can be found from the WebUI sidebar:
 - the live ``api.models.all_sessions()`` sidebar response, when available
 """
 from __future__ import annotations
+from api import private_files
 
 import argparse
 import json
@@ -399,7 +400,7 @@ def _atomic_write_json(path: Path, payload) -> None:
     text = json.dumps(payload, ensure_ascii=False, indent=2)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        with private_files.open_state(tmp, "w", encoding="utf-8") as f:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())

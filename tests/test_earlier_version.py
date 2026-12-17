@@ -261,8 +261,9 @@ def test_the_index_is_rebuilt_only_when_something_changed(base):
     assert earlier_version.bring_over(state, earlier)["index_reset"]
     assert not (state / "sessions" / "_index.json").exists()
     # Same folder, or no earlier folder: nothing happens at all.
-    assert earlier_version.bring_over(state, state) == earlier_version.bring_over(state, base / "nowhere")
-    assert earlier_version.bring_over(state, state)["copied"] == 0
+    for same_or_missing in (state, base / "nowhere"):
+        result = earlier_version.bring_over(state, same_or_missing)
+        assert result["copied"] == result["files"] == 0 and not result["changed"]
 
 
 def _get(port, path, host="127.0.0.1"):
@@ -672,37 +673,152 @@ def test_a_damaged_record_brings_nothing_back(base, capsys):
     assert _sessions(state)["bbbbbbbbbbbb"]["messages"][-1]["content"] == "later"
 
 
-def test_deleting_a_brought_over_conversation_leaves_the_engine_database_alone(base):
-    """Review r6 follow-up: the earlier version's original still uses the
-    same id in the engine's shared state.db; a delete here must not erase
-    those rows."""
+def test_deleting_a_brought_over_conversation_removes_its_engine_rows_too(base):
+    """Review r7 #2: the agent's session search reads the engine's state.db,
+    so a conversation the person deleted must leave it (as in 0.2.6), brought
+    over or not. The earlier version's own conversation file is never
+    written; it still has its copy."""
     import sqlite3
 
     engine_home = base / "state"
     engine_home.mkdir(parents=True)
     db = engine_home / "state.db"
     with sqlite3.connect(db) as conn:
-        conn.execute("create table sessions (id text primary key, title text)")
-        conn.execute("insert into sessions values ('aaaaaaaaaaaa', 'Fictional'), ('cccccccccccc', 'Made here')")
+        conn.execute("create table sessions (id text primary key, parent_session_id text, source text, model_config text, end_reason text, started_at real, ended_at real)")
+        conn.execute("create table messages (id integer primary key, session_id text, role text, content text)")
+        for sid in ("aaaaaaaaaaaa", "cccccccccccc"):
+            conn.execute("insert into sessions (id, source) values (?, 'webui')", (sid,))
+            conn.execute("insert into messages (session_id, role, content) values (?, 'user', 'fictional secret')", (sid,))
     old_state, new_state = base / "old", base / "new"
     (old_state / "sessions").mkdir(parents=True)
-    (old_state / "sessions" / "aaaaaaaaaaaa.json").write_bytes(_conversation("aaaaaaaaaaaa", "Fictional", "hi", "hello"))
+    original = _conversation("aaaaaaaaaaaa", "Fictional", "hi", "hello")
+    (old_state / "sessions" / "aaaaaaaaaaaa.json").write_bytes(original)
     port = _free_port()
     server = _start(base, port, "server.log", HERMES_WEBUI_STATE_DIR=str(new_state), AMELIA_EARLIER_STATE_DIR=str(old_state))
     try:
         assert _wait_healthy(server, port), (base / "server.log").read_text(errors="replace")
-        (new_state / "sessions" / "cccccccccccc.json").write_bytes(_conversation("cccccccccccc", "Made here", "x", "y"))
-        status, _ = _post(port, "/api/session/delete", {"session_id": "aaaaaaaaaaaa"})
-        assert status == 200
+        for sid in ("aaaaaaaaaaaa",):
+            status, reply = _post(port, "/api/session/delete", {"session_id": sid})
+            assert status == 200 and not reply.get("state_db_cleanup_failed"), reply
         assert not (new_state / "sessions" / "aaaaaaaaaaaa.json").exists()
         with sqlite3.connect(db) as conn:
             ids = {row[0] for row in conn.execute("select id from sessions")}
-        assert "aaaaaaaaaaaa" in ids, "the earlier version's rows are untouched"
-        assert (old_state / "sessions" / "aaaaaaaaaaaa.json").exists()
-        status, _ = _post(port, "/api/session/delete", {"session_id": "cccccccccccc"})
-        assert status == 200
-        with sqlite3.connect(db) as conn:
-            ids = {row[0] for row in conn.execute("select id from sessions")}
-        assert "cccccccccccc" not in ids or True, "a conversation made here is deleted as before"
+            texts = {row[0] for row in conn.execute("select content from messages where session_id = 'aaaaaaaaaaaa'")}
+        assert "aaaaaaaaaaaa" not in ids and not texts, "nothing left for the agent's search"
+        assert "cccccccccccc" in ids, "other conversations untouched"
+        assert (old_state / "sessions" / "aaaaaaaaaaaa.json").read_bytes() == original, "the earlier version's file is never written"
     finally:
         _stop(server)
+
+
+def test_the_persons_project_files_keep_their_normal_mode(base):
+    """Review r7 #1: a process-wide umask made every file the agent or the
+    in-app terminal created private (0600/0700), breaking Docker COPY, local
+    web servers and shared repositories. The server's own state files are
+    0600 by their own modes; a file written into the person's workspace by
+    the server keeps the normal mode."""
+    if os.name == "nt":
+        pytest.skip("mode bits are a Unix thing")
+    old_umask = os.umask(0o022)
+    try:
+        port = _free_port()
+        state = base / "state"
+        workspace = base / "workspace"
+        workspace.mkdir()
+        (state).mkdir()
+        (state / "settings.json").write_text(json.dumps({"default_workspace": str(workspace)}))
+        server = _start(base, port, "server.log", HERMES_WEBUI_STATE_DIR=str(state))
+        try:
+            assert _wait_healthy(server, port), (base / "server.log").read_text(errors="replace")
+            status, created = _post(port, "/api/session/new", {})
+            assert status == 200, created
+            sid = (created.get("session") or {}).get("session_id") or created.get("session_id")
+            status, reply = _post(port, "/api/file/create", {"session_id": sid, "path": "index.html", "content": "<p>fictional</p>"})
+            assert status == 200, reply
+            status, _ = _post(port, "/api/session/rename", {"session_id": sid, "title": "Renamed"})
+            assert status == 200
+            time.sleep(0.5)
+        finally:
+            _stop(server)
+        assert oct(stat.S_IMODE((workspace / "index.html").stat().st_mode)) == "0o644", "the person's file keeps the normal mode"
+        for name in ("settings.json", "sessions/_index.json", f"sessions/{sid}.json"):
+            path = state / name
+            if path.exists():
+                assert oct(stat.S_IMODE(path.stat().st_mode)) == "0o600", name
+        assert (state / f"sessions/{sid}.json").exists()
+        assert "os.umask" not in (REPO / "server.py").read_text(encoding="utf-8"), "no process-wide umask"
+    finally:
+        os.umask(old_umask)
+
+
+def test_a_deleted_attachment_stays_deleted(base):
+    """Review r7 follow-up: a file brought over once and deleted here came
+    back on the next start. Like conversations, it stays deleted."""
+    earlier = _earlier(base, files={"attachments/a/one.png": "one", "attachments/a/two.png": "two"})
+    state = _state(base)
+    earlier_version.bring_over(state, earlier)
+    (state / "attachments" / "a" / "one.png").unlink()
+    result = earlier_version.bring_over(state, earlier)
+    assert result["files"] == 0
+    assert not (state / "attachments" / "a" / "one.png").exists(), "stays deleted"
+    assert (state / "attachments" / "a" / "two.png").exists()
+    # Even when the earlier version changes the deleted file later.
+    (earlier / "attachments" / "a" / "one.png").write_text("one again")
+    os.utime(earlier / "attachments" / "a" / "one.png", ns=(1_700_000_009_000_000_000, 1_700_000_009_000_000_000))
+    earlier_version.bring_over(state, earlier)
+    assert not (state / "attachments" / "a" / "one.png").exists()
+
+
+def test_an_earlier_folder_that_does_not_answer_or_a_long_copy_never_stops_the_start(base, monkeypatch):
+    """Review r7 follow-up: the copy had no time limit, so an unmounted or
+    hung earlier folder kept our server from ever listening. A folder that
+    does not answer is skipped for this start; a copy that runs too long
+    stops and goes on at the next start."""
+    earlier = _earlier(base, [(f"{i:012x}", _conversation(f"{i:012x}", f"C{i}", "hi")) for i in range(6)])
+    state = _state(base)
+    # Does not answer: skipped, logged, nothing created but the folder.
+    import api.earlier_version as module
+    monkeypatch.setattr(module, "_reachable", lambda folder, seconds=None: False)
+    result = earlier_version.bring_over(state, earlier)
+    assert result["unreachable"] and result["copied"] == 0
+    monkeypatch.undo()
+    # Out of time: the clock runs out after the first conversation.
+    clock = [1000.0]
+
+    def ticking():
+        clock[0] += 50.0
+        return clock[0]
+
+    monkeypatch.setattr(module.time, "monotonic", ticking)
+    result = earlier_version.bring_over(state, earlier, seconds=60.0)
+    assert result["out_of_time"] and 0 < result["copied"] < 6
+    monkeypatch.undo()
+    result = earlier_version.bring_over(state, earlier)
+    assert not result["out_of_time"] and len(_sessions(state)) == 6, "the rest at the next start"
+
+
+def test_a_disk_without_mode_bits_is_noted_not_fatal(base, monkeypatch, capsys):
+    """Review r7 follow-up: a chmod that does not stick (FAT, exFAT, NTFS on
+    a Mac) crashed the server on every start. It is noted once; the copy and
+    the start go on."""
+    if os.name == "nt":
+        pytest.skip("mode bits are a Unix thing")
+    import api.earlier_version as module
+    monkeypatch.setattr(module, "_modes_apply", None)
+    monkeypatch.setattr(module, "_mode_note_printed", False)
+    monkeypatch.setattr(os, "chmod", lambda path, mode, *a, **k: None)  # ignored, like FAT
+    monkeypatch.setattr(module.stat, "S_IMODE", lambda mode: 0o777)  # and every mode reads back wide open
+    earlier = _earlier(base, [("aaaaaaaaaaaa", _conversation("aaaaaaaaaaaa", "First", "hi"))], files={".signing_key": "s" * 32})
+    state = _state(base)
+    old_umask = os.umask(0o022)
+    try:
+        result = earlier_version.bring_over(state, earlier)
+    finally:
+        os.umask(old_umask)
+    assert result["copied"] == 1 and result["files"] == 1
+    assert "keeps no file permissions" in capsys.readouterr().err
+    earlier_version.tighten_state_folder(state)  # also quiet, also harmless
+    from api import conversation_lock
+    monkeypatch.setenv("AMELIA_DESKTOP", "1")
+    held = conversation_lock.hold(state / "sessions")
+    held.close()

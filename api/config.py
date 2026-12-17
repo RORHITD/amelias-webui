@@ -9,6 +9,7 @@ Discovery order for all paths:
   4. Fail loudly with a human-readable fix-it message if required modules are missing
 """
 
+from api import private_files
 import collections
 import copy
 import hashlib
@@ -6429,7 +6430,7 @@ def _save_models_cache_to_disk(cache: dict) -> None:
             payload["_webui_version"] = runtime_version
         cache_path = _get_models_cache_path()
         tmp = str(cache_path) + f".{os.getpid()}.tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
+        with private_files.open_state(tmp, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         os.rename(tmp, str(cache_path))
     except Exception:
@@ -10089,7 +10090,7 @@ def _atomic_write_settings_text(path: Path, text: str) -> None:
     except FileNotFoundError:
         mode = 0o666 & ~_current_umask()
     try:
-        with open(tmp, "w", encoding="utf-8") as handle:
+        with private_files.open_state(tmp, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())

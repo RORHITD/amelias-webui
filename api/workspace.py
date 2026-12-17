@@ -7,6 +7,7 @@ profile has its own workspace configuration.  State files live at
 ``{profile_home}/webui_state/last_workspace.txt``.  The global STATE_DIR
 paths are used as fallback when no profile module is available.
 """
+from api import private_files
 import hashlib
 import json
 import logging
@@ -386,7 +387,7 @@ def load_workspaces() -> list:
 def save_workspaces(workspaces: list) -> None:
     ws_file = _workspaces_file()
     ws_file.parent.mkdir(parents=True, exist_ok=True)
-    ws_file.write_text(json.dumps(workspaces, ensure_ascii=False, indent=2), encoding='utf-8')
+    private_files.write_state_text(ws_file, json.dumps(workspaces, ensure_ascii=False, indent=2))
 
 
 def get_profile_default_workspace() -> str:

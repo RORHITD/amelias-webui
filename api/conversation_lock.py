@@ -307,13 +307,17 @@ def hold(directory, wait=10.0):
         existing = existing.parent
     if not storage_is_local(existing):
         raise UnsupportedFolder(UNSUPPORTED_MESSAGE)
-    # The folder and its parent (the state folder) are private to the person,
-    # 0700, created so and tightened so on every start: the earlier version
-    # kept all of this inside the engine's 0700 home.
+    # Desktop: the folder and its parent (the state folder) are private to
+    # the person, 0700, created so and tightened so on every start (the
+    # earlier version kept all of this inside the engine's 0700 home). A
+    # disk without mode bits is noted, never a reason not to start.
     from api import earlier_version
 
-    earlier_version.make_private_dir(directory.parent)
-    earlier_version.make_private_dir(directory)
+    if os.environ.get("AMELIA_DESKTOP") == "1":
+        earlier_version.make_private_dir(directory.parent)
+        earlier_version.make_private_dir(directory)
+    else:
+        directory.mkdir(parents=True, exist_ok=True)
     if _plain(os.path.realpath(directory)) != _plain(os.path.normpath(str(directory))):
         raise FolderInUse(MOVED_MESSAGE)
     handle = os.fdopen(os.open(directory / LOCK_FILE, os.O_RDWR | os.O_CREAT | os.O_APPEND, 0o600), "a+b")

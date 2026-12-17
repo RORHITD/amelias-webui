@@ -24,6 +24,7 @@ Three integration points:
    message counts for the live JSON, the .bak, and a recommendation.
 """
 from __future__ import annotations
+from api import private_files
 
 import argparse
 import json
@@ -118,7 +119,7 @@ def _rebuild_recovery_session_index(session_dir: Path) -> None:
     index_path = session_dir / '_index.json'
     tmp = index_path.with_suffix(f'.tmp.recovery.{os.getpid()}.{threading.current_thread().ident}')
     try:
-        with open(tmp, 'w', encoding='utf-8') as fh:
+        with private_files.open_state(tmp, 'w', encoding='utf-8') as fh:
             fh.write(json.dumps(entries, ensure_ascii=False, indent=2))
             fh.flush()
             os.fsync(fh.fileno())

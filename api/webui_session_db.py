@@ -6,6 +6,7 @@ unified SessionDB contract can be tested without changing persistence behavior.
 """
 
 from __future__ import annotations
+from api import private_files
 
 import copy
 import json
@@ -223,7 +224,7 @@ class WebUIJsonSessionDB:
         payload = json.dumps(data, ensure_ascii=False, indent=2)
         tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.current_thread().ident}")
         try:
-            with open(tmp, "w", encoding="utf-8") as handle:
+            with private_files.open_state(tmp, "w", encoding="utf-8") as handle:
                 handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
