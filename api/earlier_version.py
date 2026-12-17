@@ -21,7 +21,8 @@ Rules (every one of them leaves the earlier folder untouched):
 - Every start: files in the other subfolders (attachments, uploads, ...) that
   the new folder lacks are copied. Nothing is overwritten, nothing deleted.
 - Every start, each conversation ``sessions/<id>.json`` by content hash,
-  recorded in ``sessions/.brought-over.json``:
+  recorded in ``sessions/_brought_over.json`` (an underscore name, which the
+  server never reads as a conversation):
   never brought over -> copied; brought over and unchanged since -> left alone
   (so a conversation deleted here stays deleted); changed in the earlier
   version while the copy here is exactly what was brought over -> the copy is
@@ -43,7 +44,7 @@ import sys
 import uuid
 from pathlib import Path
 
-RECORD_FILE = ".brought-over.json"
+RECORD_FILE = "_brought_over.json"
 RECORD_VERSION = 1
 SEPARATE_SUFFIX = " (earlier version)"
 INDEX_FILE = "_index.json"
@@ -63,7 +64,6 @@ def _never(name):
         or name.endswith(".bak")
         or ".tmp" in name
         or name.startswith(".server.")
-        or name.startswith(".brought-over")
     )
 
 

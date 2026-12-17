@@ -226,7 +226,7 @@ def test_damaged_logs_caches_journals_and_the_index_are_never_copied(base):
     state = _state(base)
     earlier_version.bring_over(state, earlier)
     names = sorted(str(p.relative_to(state)) for p in state.rglob("*") if p.is_file())
-    assert names == ["sessions/.brought-over.json", "sessions/aaaaaaaaaaaa.json"], names
+    assert names == ["sessions/_brought_over.json", "sessions/aaaaaaaaaaaa.json"], names
     assert not (state / "sessions" / ".desktop-store-id").exists(), "the label belongs to its own folder"
 
 
@@ -316,7 +316,7 @@ def test_the_server_brings_things_over_under_its_lock_before_it_listens(base):
             assert log.index("Brought over") < log.index("listening on"), "before it listens"
             assert set(_record(new_state)) == {"aaaaaaaaaaaa", "fictional0000"}
             listed = _listed(new_port)
-            assert {"aaaaaaaaaaaa", "fictional0000"} <= set(listed), listed.keys()
+            assert set(listed) == {"aaaaaaaaaaaa", "fictional0000"}, "exactly the conversations, no bookkeeping rows"
             assert listed["aaaaaaaaaaaa"]["title"] == "Fictional first"
             # The person opens the copy of the reply in progress: whatever
             # 0.2.7 writes, it writes in its own folder.
