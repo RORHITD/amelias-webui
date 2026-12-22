@@ -15,6 +15,15 @@
 
 ---
 
+## Local test routes
+
+The isolated test server sets `HERMES_WEBUI_TEST_ROUTES=1` for its own process.
+Only with that setting and a peer address of `127.0.0.1` can it serve
+`/api/approval/inject_test`, `/api/clarify/inject_test` and
+`/api/updates/check?simulate=1`. Otherwise those requests return 404.
+Leave this setting unset on regular servers. Run
+`./scripts/test.sh tests/test_local_test_routes.py` to check both modes.
+
 ## Static JS runtime lint (brick-class regression guard)
 
 Some JS bugs throw a `TypeError`/`ReferenceError` only when a specific function

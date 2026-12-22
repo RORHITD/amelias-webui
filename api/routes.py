@@ -13062,6 +13062,14 @@ def _render_index_shell_base() -> str:
     return base
 
 
+def _test_routes_enabled(handler) -> bool:
+    # A relayed request also arrives from loopback. Only test servers opt in.
+    return (
+        os.environ.get("HERMES_WEBUI_TEST_ROUTES") == "1"
+        and handler.client_address[0] == "127.0.0.1"
+    )
+
+
 def handle_get(handler, parsed) -> bool:
     """Handle all GET routes. Returns True if handled, False for 404."""
     proxy_result = _handle_extension_sidecar_proxy(handler, parsed, "GET")
@@ -14538,16 +14546,14 @@ def handle_get(handler, parsed) -> bool:
             return bad(handler, str(e), 503)
 
     if parsed.path == "/api/updates/check":
+        simulate = parse_qs(parsed.query).get("simulate", ["0"])[0] == "1"
+        if simulate and not _test_routes_enabled(handler):
+            return j(handler, {"error": "not found"}, status=404)
         settings = load_settings()
         if not settings.get("check_for_updates", True):
             return j(handler, {"disabled": True})
         include_agent_updates = not bool(settings.get("ignore_agent_updates"))
-        qs = parse_qs(parsed.query)
-        # ?simulate=1 returns fake behind counts for UI testing (localhost only)
-        if (
-            qs.get("simulate", ["0"])[0] == "1"
-            and handler.client_address[0] == "127.0.0.1"
-        ):
+        if simulate:
             return j(
                 handler,
                 {
@@ -14686,8 +14692,7 @@ def handle_get(handler, parsed) -> bool:
         return _handle_approval_sse_stream(handler, parsed)
 
     if parsed.path == "/api/approval/inject_test":
-        # Loopback-only: used by automated tests; blocked from any remote client
-        if handler.client_address[0] != "127.0.0.1":
+        if not _test_routes_enabled(handler):
             return j(handler, {"error": "not found"}, status=404)
         return _handle_approval_inject(handler, parsed)
 
@@ -14701,8 +14706,7 @@ def handle_get(handler, parsed) -> bool:
         return _handle_session_sse_stream(handler, parsed)
 
     if parsed.path == "/api/clarify/inject_test":
-        # Loopback-only: used by automated tests; blocked from any remote client
-        if handler.client_address[0] != "127.0.0.1":
+        if not _test_routes_enabled(handler):
             return j(handler, {"error": "not found"}, status=404)
         return _handle_clarify_inject(handler, parsed)
 
